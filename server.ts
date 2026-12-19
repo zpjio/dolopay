@@ -66,7 +66,9 @@ import {
 } from './src/server/security';
 
 const PORT = 3000;
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_DIR = process.env.DOLOPAY_DATA_DIR?.trim()
+  ? path.resolve(process.env.DOLOPAY_DATA_DIR.trim())
+  : path.resolve(process.cwd(), '.data');
 const UPLOADED_QR_DIR = path.resolve(DATA_DIR, 'qrcodes');
 const STATIC_QR_DIR = path.resolve(process.cwd(), 'public', 'qrcodes');
 const STATE_FILE = path.resolve(DATA_DIR, 'dolopay-state.json');
@@ -105,6 +107,7 @@ const defaultAppSecret =
   process.env.DOLOPAY_API_SECRET?.trim() || generateSecureSecret('sec', 16);
 const TRUST_PROXY = process.env.DOLOPAY_TRUST_PROXY === 'true';
 const PUBLIC_CASHIER_ENABLED = process.env.DOLOPAY_PUBLIC_CASHIER_ENABLED !== 'false';
+const ENV_FORCE_OVERRIDE = process.env.DOLOPAY_ENV_FORCE_OVERRIDE === 'true';
 
 const initialEnvOriginCheck = validateSafeHttpUrl(
   process.env.PUBLIC_BASE_URL || process.env.APP_URL || ''
@@ -129,10 +132,15 @@ const ipWebhookRateLimitBuckets = new Map<string, number[]>();
 const ipMarkPaidRateLimitBuckets = new Map<string, number[]>();
 const ipApprovalRateLimitBuckets = new Map<string, number[]>();
 
-function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
+function applyEnvOverridesToSettings(
+  base: GatewaySettings,
+  hasPersistedSettings = false,
+  forceOverride = ENV_FORCE_OVERRIDE
+): GatewaySettings {
   const next: GatewaySettings = structuredClone(base);
+  const shouldApply = (current: string) => forceOverride || !current.trim();
 
-  if (process.env.PUBLIC_BASE_URL?.trim()) {
+  if (process.env.PUBLIC_BASE_URL?.trim() && shouldApply(next.publicBaseUrl)) {
     const check = validateSafeHttpUrl(process.env.PUBLIC_BASE_URL.trim());
     if (check.ok) {
       next.publicBaseUrl = check.origin;
@@ -144,35 +152,46 @@ function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
     }
   }
 
-  // SMTP Email env overrides
-  if (process.env.SMTP_HOST?.trim()) {
+  // SMTP Email env overrides (persisted admin settings win unless empty or DOLOPAY_ENV_FORCE_OVERRIDE=true)
+  if (process.env.SMTP_HOST?.trim() && shouldApply(next.email.host)) {
     next.email.host = process.env.SMTP_HOST.trim();
     next.email.enabled = true;
   }
-  if (process.env.SMTP_PORT?.trim()) {
+  if (
+    process.env.SMTP_PORT?.trim() &&
+    (forceOverride || !hasPersistedSettings || !next.email.port)
+  ) {
     const p = Number(process.env.SMTP_PORT.trim());
     if (Number.isFinite(p) && p > 0) {
       next.email.port = p;
       next.email.secure = p === 465;
     }
   }
-  if (process.env.SMTP_USER?.trim()) next.email.user = process.env.SMTP_USER.trim();
-  if (process.env.SMTP_PASS?.trim()) next.email.pass = process.env.SMTP_PASS.trim();
-  if (process.env.SMTP_FROM?.trim()) next.email.from = process.env.SMTP_FROM.trim();
-  if (process.env.ADMIN_EMAIL?.trim()) next.email.adminTo = process.env.ADMIN_EMAIL.trim();
+  if (process.env.SMTP_USER?.trim() && shouldApply(next.email.user)) {
+    next.email.user = process.env.SMTP_USER.trim();
+  }
+  if (process.env.SMTP_PASS?.trim() && shouldApply(next.email.pass)) {
+    next.email.pass = process.env.SMTP_PASS.trim();
+  }
+  if (process.env.SMTP_FROM?.trim() && shouldApply(next.email.from)) {
+    next.email.from = process.env.SMTP_FROM.trim();
+  }
+  if (process.env.ADMIN_EMAIL?.trim() && shouldApply(next.email.adminTo)) {
+    next.email.adminTo = process.env.ADMIN_EMAIL.trim();
+  }
 
   // Feishu env overrides
-  if (process.env.FEISHU_WEBHOOK_URL?.trim()) {
+  if (process.env.FEISHU_WEBHOOK_URL?.trim() && shouldApply(next.feishu.webhookUrl)) {
     next.feishu.webhookUrl = process.env.FEISHU_WEBHOOK_URL.trim();
     next.feishu.enabled = true;
   }
   const feishuSecret = (process.env.FEISHU_WEBHOOK_SECRET || process.env.FEISHU_SECRET || '').trim();
-  if (feishuSecret) {
+  if (feishuSecret && shouldApply(next.feishu.secret)) {
     next.feishu.secret = feishuSecret;
   }
 
   // DingTalk env overrides
-  if (process.env.DINGTALK_WEBHOOK_URL?.trim()) {
+  if (process.env.DINGTALK_WEBHOOK_URL?.trim() && shouldApply(next.dingtalk.webhookUrl)) {
     next.dingtalk.webhookUrl = process.env.DINGTALK_WEBHOOK_URL.trim();
     next.dingtalk.enabled = true;
   }
@@ -181,23 +200,31 @@ function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
     process.env.DINGTALK_SECRET ||
     ''
   ).trim();
-  if (dingtalkSecret) {
+  if (dingtalkSecret && shouldApply(next.dingtalk.secret)) {
     next.dingtalk.secret = dingtalkSecret;
   }
 
-  if (process.env.DOLOPAY_SITE_TITLE?.trim()) {
+  if (
+    process.env.DOLOPAY_SITE_TITLE?.trim() &&
+    (forceOverride || !hasPersistedSettings || !next.siteTitle.trim())
+  ) {
     next.siteTitle = process.env.DOLOPAY_SITE_TITLE.trim().slice(0, 50);
   }
 
   // Optional plugins env overrides
-  if (process.env.BARK_PUSH_URL?.trim()) next.bark.pushUrl = process.env.BARK_PUSH_URL.trim();
-  if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+  if (process.env.BARK_PUSH_URL?.trim() && shouldApply(next.bark.pushUrl)) {
+    next.bark.pushUrl = process.env.BARK_PUSH_URL.trim();
+  }
+  if (process.env.TELEGRAM_BOT_TOKEN?.trim() && shouldApply(next.telegram.botToken)) {
     next.telegram.botToken = process.env.TELEGRAM_BOT_TOKEN.trim();
   }
-  if (process.env.TELEGRAM_CHAT_ID?.trim()) {
+  if (process.env.TELEGRAM_CHAT_ID?.trim() && shouldApply(next.telegram.chatId)) {
     next.telegram.chatId = process.env.TELEGRAM_CHAT_ID.trim();
   }
-  if (process.env.DOLOPAY_ANDROID_SECRET?.trim()) {
+  if (
+    process.env.DOLOPAY_ANDROID_SECRET?.trim() &&
+    (forceOverride || !hasPersistedSettings || !next.androidWebhookSecret.trim())
+  ) {
     next.androidWebhookSecret = process.env.DOLOPAY_ANDROID_SECRET.trim();
   }
 
@@ -211,6 +238,7 @@ function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
 }
 
 function loadPersistedState() {
+  let hasPersistedSettings = false;
   try {
     if (fs.existsSync(STATE_FILE)) {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
@@ -232,6 +260,7 @@ function loadPersistedState() {
         }
       }
       if (parsed.settings) {
+        hasPersistedSettings = true;
         const defaults = createInitialGatewaySettings({
           androidWebhookSecret: defaultAndroidSecret,
         });
@@ -272,7 +301,7 @@ function loadPersistedState() {
   if (process.env.DOLOPAY_ADMIN_PASSWORD?.trim() && !adminPasswordHash) {
     adminPasswordHash = hashAdminPassword(process.env.DOLOPAY_ADMIN_PASSWORD.trim());
   }
-  serverSettings = applyEnvOverridesToSettings(serverSettings);
+  serverSettings = applyEnvOverridesToSettings(serverSettings, hasPersistedSettings);
 
   // Ensure every order has a valid approval token
   const now = Date.now();
@@ -1531,15 +1560,15 @@ async function startServer() {
       return res.status(401).json({ code: -1, msg: '易支付 MD5 签名校验失败' });
     }
 
-    const { updatedOrders: sweptEpayOrders } = sweepExpiredOrders(serverOrders, nowMs);
-    serverOrders = sweptEpayOrders;
-
     const channelMap: Record<string, PaymentChannel> = {
       alipay: 'alipay',
       wxpay: 'wechat',
       wechat: 'wechat',
       unionpay: 'unionpay',
     };
+    const { updatedOrders: sweptEpayOrders } = sweepExpiredOrders(serverOrders, nowMs);
+    serverOrders = sweptEpayOrders;
+
     const targetChannel = channelMap[type] || 'alipay';
     const nominalCents = yuanToCents(money);
 
