@@ -60,6 +60,7 @@ import {
   sanitizeOriginFromHeaders,
   validateSafeHttpUrl,
   validateSafeOutboundUrl,
+  validateSafeSmtpHost,
   verifyAdminPasswordHash,
   type StoredPasswordHash,
 } from './src/server/security';
@@ -100,7 +101,10 @@ let approvalSecret =
   process.env.DOLOPAY_APPROVAL_SECRET?.trim() || generateSecureSecret('dpappr', 24);
 const defaultAndroidSecret =
   process.env.DOLOPAY_ANDROID_SECRET?.trim() || generateSecureSecret('dpand', 16);
-const defaultAppSecret = generateSecureSecret('sec', 16);
+const defaultAppSecret =
+  process.env.DOLOPAY_API_SECRET?.trim() || generateSecureSecret('sec', 16);
+const TRUST_PROXY = process.env.DOLOPAY_TRUST_PROXY === 'true';
+const PUBLIC_CASHIER_ENABLED = process.env.DOLOPAY_PUBLIC_CASHIER_ENABLED !== 'false';
 
 const initialEnvOriginCheck = validateSafeHttpUrl(
   process.env.PUBLIC_BASE_URL || process.env.APP_URL || ''
@@ -162,8 +166,9 @@ function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
     next.feishu.webhookUrl = process.env.FEISHU_WEBHOOK_URL.trim();
     next.feishu.enabled = true;
   }
-  if (process.env.FEISHU_SECRET?.trim()) {
-    next.feishu.secret = process.env.FEISHU_SECRET.trim();
+  const feishuSecret = (process.env.FEISHU_WEBHOOK_SECRET || process.env.FEISHU_SECRET || '').trim();
+  if (feishuSecret) {
+    next.feishu.secret = feishuSecret;
   }
 
   // DingTalk env overrides
@@ -171,8 +176,17 @@ function applyEnvOverridesToSettings(base: GatewaySettings): GatewaySettings {
     next.dingtalk.webhookUrl = process.env.DINGTALK_WEBHOOK_URL.trim();
     next.dingtalk.enabled = true;
   }
-  if (process.env.DINGTALK_SECRET?.trim()) {
-    next.dingtalk.secret = process.env.DINGTALK_SECRET.trim();
+  const dingtalkSecret = (
+    process.env.DINGTALK_WEBHOOK_SECRET ||
+    process.env.DINGTALK_SECRET ||
+    ''
+  ).trim();
+  if (dingtalkSecret) {
+    next.dingtalk.secret = dingtalkSecret;
+  }
+
+  if (process.env.DOLOPAY_SITE_TITLE?.trim()) {
+    next.siteTitle = process.env.DOLOPAY_SITE_TITLE.trim().slice(0, 50);
   }
 
   // Optional plugins env overrides
@@ -288,11 +302,16 @@ function savePersistedState() {
       settings: serverSettings,
       qrSlots: serverQrSlots,
       connectedApps: serverConnectedApps,
-      orders: serverOrders.slice(0, 500),
+      orders: [
+        ...serverOrders.filter((o) => o.status === 'PENDING_PAYMENT' || o.status === 'AWAITING_APPROVAL'),
+        ...serverOrders
+          .filter((o) => o.status !== 'PENDING_PAYMENT' && o.status !== 'AWAITING_APPROVAL')
+          .slice(0, 500),
+      ],
       securityAuditLogs: securityAuditLogs.slice(0, 100),
     };
     const tmpFile = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
+    fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, STATE_FILE);
   } catch (err) {
     console.warn('[DoloPay] Failed to save persisted state:', err);
@@ -323,11 +342,64 @@ function appendAuditLog(
 }
 
 function extractClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim() !== '') {
-    return xff.split(',')[0].trim();
+  if (TRUST_PROXY) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim() !== '') {
+      const hops = xff
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (hops.length > 0) {
+        return hops[hops.length - 1];
+      }
+    }
+    const xRealIp = req.headers['x-real-ip'];
+    if (typeof xRealIp === 'string' && xRealIp.trim() !== '') {
+      return xRealIp.trim();
+    }
   }
   return req.socket.remoteAddress || '127.0.0.1';
+}
+
+function generateOrderId(nowMs: number): string {
+  return `DP${nowMs.toString().slice(-8)}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function verifyMerchantHeaderAuth(
+  req: Request,
+  signedFields: Record<string, string | number | undefined>,
+  nowMs: number
+): { ok: true; app: ConnectedApp } | { ok: false; present: boolean; error: string } {
+  const appIdHeader = req.headers['x-dolopay-app-id'];
+  const tsHeader = req.headers['x-dolopay-timestamp'];
+  const sigHeader = req.headers['x-dolopay-signature'];
+  const appId = typeof appIdHeader === 'string' ? appIdHeader.trim() : '';
+  const tsRaw = typeof tsHeader === 'string' ? tsHeader.trim() : '';
+  const sig = typeof sigHeader === 'string' ? sigHeader.trim() : '';
+
+  if (!appId && !tsRaw && !sig) {
+    return { ok: false, present: false, error: '未提供商户签名请求头' };
+  }
+  if (!appId || !tsRaw || !sig) {
+    return { ok: false, present: true, error: '商户签名请求头不完整' };
+  }
+  const ts = Number(tsRaw);
+  if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > 300_000) {
+    return { ok: false, present: true, error: '商户请求时间戳无效或已过期' };
+  }
+  const app = serverConnectedApps.find((a) => a.appId === appId && a.enabled);
+  if (!app) {
+    return { ok: false, present: true, error: '无效或已禁用的商户 appId' };
+  }
+  const { sign: expectedSign } = computeCanonicalOpenApiSign(
+    { ...signedFields, appId: app.appId, timestamp: ts },
+    app.appSecret,
+    'HMAC-SHA256'
+  );
+  if (!constantTimeEqual(sig, expectedSign)) {
+    return { ok: false, present: true, error: '商户请求 HMAC-SHA256 签名校验未通过' };
+  }
+  return { ok: true, app };
 }
 
 /**
@@ -531,6 +603,45 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const settlingOrderIds = new Set<string>();
+const scheduledWebhookRetryIds = new Set<string>();
+const WEBHOOK_RETRY_DELAYS_MS = [15_000, 60_000, 300_000];
+
+function scheduleWebhookRetry(orderId: string, retryIndex: number) {
+  if (retryIndex >= WEBHOOK_RETRY_DELAYS_MS.length) return;
+  if (scheduledWebhookRetryIds.has(orderId)) return;
+  scheduledWebhookRetryIds.add(orderId);
+  const delayMs = WEBHOOK_RETRY_DELAYS_MS[retryIndex];
+  const timer = setTimeout(async () => {
+    scheduledWebhookRetryIds.delete(orderId);
+    const current = serverOrders.find((o) => o.id === orderId);
+    if (!current || current.status !== 'PAID' || current.webhookStatus === 'DELIVERED') {
+      return;
+    }
+    const connectedApp = serverConnectedApps.find((a) => a.appId === current.appId);
+    const result = await dispatchMerchantWebhook({
+      order: current,
+      connectedApp,
+      fallbackSecretKey: connectedApp?.appSecret || sessionSecret,
+      nowMs: Date.now(),
+    });
+    const updated: DoloPayOrder = {
+      ...current,
+      webhookStatus: result.status,
+      webhookAttempts: (current.webhookAttempts || 0) + 1,
+      webhookLastResponse: result.responseText,
+    };
+    serverOrders = serverOrders.map((o) => (o.id === updated.id ? updated : o));
+    savePersistedState();
+    if (result.status === 'FAILED') {
+      scheduleWebhookRetry(orderId, retryIndex + 1);
+    }
+  }, delayMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
 async function settleAndApproveOrder(params: {
   order: DoloPayOrder;
   settlementMethod: SettlementMethod;
@@ -539,53 +650,81 @@ async function settleAndApproveOrder(params: {
   const nowMs = Date.now();
   const { order, settlementMethod, clientIp } = params;
 
-  const updatedOrder: DoloPayOrder = {
-    ...order,
-    status: 'PAID',
-    paidAt: nowMs,
-    settlementMethod,
-  };
-
-  const connectedApp = serverConnectedApps.find((a) => a.appId === order.appId);
-  const webhookResult = await dispatchMerchantWebhook({
-    order: updatedOrder,
-    connectedApp,
-    fallbackSecretKey: connectedApp?.appSecret || sessionSecret,
-    nowMs,
-  });
-
-  updatedOrder.webhookStatus = webhookResult.status;
-  updatedOrder.webhookAttempts = (order.webhookAttempts || 0) + 1;
-  updatedOrder.webhookLastResponse = webhookResult.responseText;
-
-  serverOrders = serverOrders.map((o) => (o.id === updatedOrder.id ? updatedOrder : o));
-
-  if (connectedApp && order.status !== 'PAID') {
-    serverConnectedApps = serverConnectedApps.map((a) =>
-      a.id === connectedApp.id
-        ? {
-            ...a,
-            totalOrders: a.totalOrders + 1,
-            totalPaidCents: a.totalPaidCents + updatedOrder.actualAmountCents,
-          }
-        : a
-    );
+  const latest = serverOrders.find((o) => o.id === order.id) || order;
+  if (latest.status === 'PAID' || settlingOrderIds.has(order.id)) {
+    return latest;
   }
 
-  appendAuditLog(
-    'INFO',
-    'ORDER_APPROVED',
-    clientIp,
-    `订单 ${updatedOrder.id} (¥${centsToYuan(updatedOrder.actualAmountCents)} · 口令 ${updatedOrder.remarkCode}) 已核销放行 [${settlementMethod}]`
-  );
-  savePersistedState();
+  settlingOrderIds.add(order.id);
+  try {
+    // Commit PAID state synchronously BEFORE awaiting outbound webhook to prevent concurrent double-settlement
+    const committedOrder: DoloPayOrder = {
+      ...latest,
+      status: 'PAID',
+      paidAt: nowMs,
+      settlementMethod,
+    };
 
-  void sendBuyerReceiptEmailIfConfigured(serverSettings, updatedOrder);
-  return updatedOrder;
+    const connectedApp = serverConnectedApps.find((a) => a.appId === committedOrder.appId);
+    serverOrders = serverOrders.map((o) => (o.id === committedOrder.id ? committedOrder : o));
+
+    if (connectedApp) {
+      serverConnectedApps = serverConnectedApps.map((a) =>
+        a.id === connectedApp.id
+          ? {
+              ...a,
+              totalOrders: a.totalOrders + 1,
+              totalPaidCents: a.totalPaidCents + committedOrder.actualAmountCents,
+            }
+          : a
+      );
+    }
+
+    appendAuditLog(
+      'INFO',
+      'ORDER_APPROVED',
+      clientIp,
+      `订单 ${committedOrder.id} (¥${centsToYuan(committedOrder.actualAmountCents)} · 口令 ${committedOrder.remarkCode}) 已核销放行 [${settlementMethod}]`
+    );
+    savePersistedState();
+
+    const webhookResult = await dispatchMerchantWebhook({
+      order: committedOrder,
+      connectedApp,
+      fallbackSecretKey: connectedApp?.appSecret || sessionSecret,
+      nowMs: Date.now(),
+    });
+
+    const finalOrder: DoloPayOrder = {
+      ...committedOrder,
+      webhookStatus: webhookResult.status,
+      webhookAttempts: (committedOrder.webhookAttempts || 0) + 1,
+      webhookLastResponse: webhookResult.responseText,
+    };
+
+    serverOrders = serverOrders.map((o) => (o.id === finalOrder.id ? finalOrder : o));
+    savePersistedState();
+
+    if (webhookResult.status === 'FAILED') {
+      scheduleWebhookRetry(finalOrder.id, 0);
+    }
+
+    void sendBuyerReceiptEmailIfConfigured(serverSettings, finalOrder);
+    return finalOrder;
+  } finally {
+    settlingOrderIds.delete(order.id);
+  }
 }
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
@@ -686,6 +825,13 @@ async function startServer() {
   // 2. Public Cashier Order Creation, Polling & Buyer "I Have Paid" Trigger
   // =========================================================================
   app.post('/api/v1/public/orders', (req, res) => {
+    if (!PUBLIC_CASHIER_ENABLED) {
+      return res.status(403).json({
+        code: 403,
+        errorCode: 'PUBLIC_CASHIER_DISABLED',
+        msg: '当前网关已关闭匿名公共收银台，请通过商户签名接口下单',
+      });
+    }
     const nowMs = Date.now();
     const clientIp = extractClientIp(req);
 
@@ -733,7 +879,7 @@ async function startServer() {
       });
     }
 
-    const orderId = `DP${nowMs.toString().slice(-8)}${crypto.randomInt(10, 99)}`;
+    const orderId = generateOrderId(nowMs);
     const remarkCode = generate6DigitRemarkCode(serverOrders, nowMs);
     const expiresAt = nowMs + serverSettings.orderTtlSeconds * 1000;
     const approvalToken = signOrderApprovalToken(
@@ -847,18 +993,25 @@ async function startServer() {
     const nowMs = Date.now();
     const clientIp = extractClientIp(req);
 
-    // Rate limit mark-paid per IP
-    const rateCheck = checkSlidingWindowRateLimit({
-      bucketMap: ipMarkPaidRateLimitBuckets,
-      clientIp,
-      limitPerMinute: 10,
-      nowMs,
-    });
-    if (!rateCheck.allowed) {
-      return res.status(429).json({
-        code: 429,
-        msg: `提醒过于频繁，请 ${rateCheck.retryAfterSeconds} 秒后再试`,
+    const merchantAuth = verifyMerchantHeaderAuth(req, { orderId: req.params.id }, nowMs);
+    if (!merchantAuth.ok && merchantAuth.present) {
+      return res.status(401).json({ code: 401, msg: merchantAuth.error });
+    }
+
+    // Rate limit unauthenticated public mark-paid per IP; authenticated merchant server calls bypass single-IP cap
+    if (!merchantAuth.ok) {
+      const rateCheck = checkSlidingWindowRateLimit({
+        bucketMap: ipMarkPaidRateLimitBuckets,
+        clientIp,
+        limitPerMinute: 10,
+        nowMs,
       });
+      if (!rateCheck.allowed) {
+        return res.status(429).json({
+          code: 429,
+          msg: `提醒过于频繁，请 ${rateCheck.retryAfterSeconds} 秒后再试`,
+        });
+      }
     }
 
     const { updatedOrders } = sweepExpiredOrders(serverOrders, nowMs);
@@ -867,6 +1020,9 @@ async function startServer() {
     const target = serverOrders.find((o) => o.id === req.params.id);
     if (!target) {
       return res.status(404).json({ code: 404, msg: '订单不存在' });
+    }
+    if (merchantAuth.ok && target.appId !== merchantAuth.app.appId) {
+      return res.status(403).json({ code: 403, msg: '无权操作其他商户应用的订单' });
     }
     if (target.status === 'PAID') {
       return res.json({
@@ -1045,6 +1201,12 @@ async function startServer() {
         data: { orderId: order.id, status: order.status, paidAt: order.paidAt },
       });
     }
+    if (order.status === 'REJECTED' || order.status === 'EXPIRED') {
+      return res.status(400).json({
+        code: 400,
+        msg: `订单当前状态为 ${order.status}，无法通过快捷审批链接再次变更，请在管理后台核实`,
+      });
+    }
 
     if (normalizedDecision === 'APPROVE') {
       const settled = await settleAndApproveOrder({
@@ -1110,10 +1272,12 @@ async function startServer() {
       sign,
     } = req.body || {};
 
-    const connectedApp =
-      serverConnectedApps.find((a) => a.appId === appId && a.enabled) || serverConnectedApps[0];
+    const normalizedAppId = String(appId || '').trim();
+    const connectedApp = serverConnectedApps.find(
+      (a) => a.appId === normalizedAppId && a.enabled && a.protocol !== 'EPAY_COMPAT'
+    );
     if (!connectedApp) {
-      return res.status(401).json({ code: 401, msg: '无效或已禁用的 appId' });
+      return res.status(401).json({ code: 401, msg: '无效、已禁用或协议不匹配的 appId' });
     }
 
     if (notifyUrl && String(notifyUrl).trim()) {
@@ -1163,9 +1327,47 @@ async function startServer() {
       });
     }
 
+    const { updatedOrders: sweptOrders } = sweepExpiredOrders(serverOrders, nowMs);
+    serverOrders = sweptOrders;
+
     const validChannels = getEnabledChannels();
     const targetChannel: PaymentChannel = validChannels.includes(channel) ? channel : 'alipay';
     const nominalCents = yuanToCents(amount);
+
+    const trimmedOutTradeNo = String(outTradeNo || '').trim().slice(0, 64);
+    if (trimmedOutTradeNo) {
+      const existing = serverOrders.find(
+        (o) =>
+          o.appId === connectedApp.appId &&
+          o.outTradeNo === trimmedOutTradeNo &&
+          (o.status === 'PENDING_PAYMENT' || o.status === 'AWAITING_APPROVAL') &&
+          o.expiresAt > nowMs
+      );
+      if (existing) {
+        if (existing.nominalAmountCents !== nominalCents || existing.channel !== targetChannel) {
+          return res.status(409).json({
+            code: 409,
+            errorCode: 'OUT_TRADE_NO_CONFLICT',
+            msg: '商户订单号已存在但金额或支付渠道不一致',
+          });
+        }
+        const baseUrl = resolveTrustedPublicBaseUrl();
+        return res.status(200).json({
+          code: 0,
+          msg: 'ok',
+          data: {
+            orderId: existing.id,
+            outTradeNo: existing.outTradeNo,
+            channel: existing.channel,
+            nominalAmountYuan: centsToYuan(existing.nominalAmountCents),
+            actualAmountYuan: centsToYuan(existing.actualAmountCents),
+            remarkCode: existing.remarkCode,
+            expiresAt: existing.expiresAt,
+            cashierUrl: `${baseUrl}/?orderId=${encodeURIComponent(existing.id)}`,
+          },
+        });
+      }
+    }
 
     const alloc = allocatePayableAmount({
       channel: targetChannel,
@@ -1173,6 +1375,7 @@ async function startServer() {
       clientIp,
       existingOrders: serverOrders,
       maxPendingPerIp: serverSettings.maxPendingPerIp,
+      skipIpPendingLimit: true,
       enableCentFloat: Boolean(serverSettings.plugins.centFloat),
       floatStrategy: serverSettings.floatStrategy,
       maxFloatSteps: serverSettings.maxFloatSteps,
@@ -1187,7 +1390,7 @@ async function startServer() {
       });
     }
 
-    const orderId = `DP${nowMs.toString().slice(-8)}${crypto.randomInt(10, 99)}`;
+    const orderId = generateOrderId(nowMs);
     const remarkCode = generate6DigitRemarkCode(serverOrders, nowMs);
     const expiresAt = nowMs + serverSettings.orderTtlSeconds * 1000;
     const approvalToken = signOrderApprovalToken(
@@ -1244,6 +1447,44 @@ async function startServer() {
     });
   });
 
+  // Signed Merchant Order Query API (Active Reconciliation by outTradeNo)
+  app.get('/api/v1/merchant/orders/:outTradeNo', (req, res) => {
+    const nowMs = Date.now();
+    const outTradeNo = String(req.params.outTradeNo || '').trim();
+    const auth = verifyMerchantHeaderAuth(req, { outTradeNo }, nowMs);
+    if (!auth.ok) {
+      return res.status(401).json({ code: 401, msg: auth.error });
+    }
+    const { updatedOrders } = sweepExpiredOrders(serverOrders, nowMs);
+    serverOrders = updatedOrders;
+
+    const order = serverOrders.find(
+      (o) => o.appId === auth.app.appId && (o.outTradeNo === outTradeNo || o.id === outTradeNo)
+    );
+    if (!order) {
+      return res.status(404).json({ code: 404, msg: '未找到该商户订单' });
+    }
+    return res.json({
+      code: 0,
+      data: {
+        orderId: order.id,
+        outTradeNo: order.outTradeNo,
+        appId: order.appId,
+        channel: order.channel,
+        nominalAmountCents: order.nominalAmountCents,
+        actualAmountCents: order.actualAmountCents,
+        actualAmountYuan: centsToYuan(order.actualAmountCents),
+        remarkCode: order.remarkCode,
+        attach: order.attach || '',
+        status: order.status,
+        createdAt: order.createdAt,
+        expiresAt: order.expiresAt,
+        paidAt: order.paidAt,
+        webhookStatus: order.webhookStatus,
+      },
+    });
+  });
+
   // =========================================================================
   // 5. Optional Plugin Endpoints (EPay Compat & Android Listener Webhook)
   // =========================================================================
@@ -1260,13 +1501,13 @@ async function startServer() {
     const params = { ...(req.query as Record<string, string>), ...(req.body as Record<string, string>) };
     const { pid, type, out_trade_no, notify_url, return_url, name, money, param, sign } = params;
 
-    const epayApp =
-      serverConnectedApps.find((a) => a.appId === pid && a.enabled) ||
-      serverConnectedApps.find((a) => a.protocol === 'EPAY_COMPAT' && a.enabled) ||
-      serverConnectedApps[0];
+    const normalizedPid = String(pid || '').trim();
+    const epayApp = serverConnectedApps.find(
+      (a) => a.appId === normalizedPid && a.enabled && a.protocol === 'EPAY_COMPAT'
+    );
 
     if (!epayApp) {
-      return res.status(400).json({ code: -1, msg: '未找到匹配的易支付商户 PID' });
+      return res.status(401).json({ code: -1, msg: '无效、已禁用或未启用易支付协议的商户 PID' });
     }
 
     if (notify_url && String(notify_url).trim()) {
@@ -1290,6 +1531,9 @@ async function startServer() {
       return res.status(401).json({ code: -1, msg: '易支付 MD5 签名校验失败' });
     }
 
+    const { updatedOrders: sweptEpayOrders } = sweepExpiredOrders(serverOrders, nowMs);
+    serverOrders = sweptEpayOrders;
+
     const channelMap: Record<string, PaymentChannel> = {
       alipay: 'alipay',
       wxpay: 'wechat',
@@ -1305,6 +1549,7 @@ async function startServer() {
       clientIp,
       existingOrders: serverOrders,
       maxPendingPerIp: serverSettings.maxPendingPerIp,
+      skipIpPendingLimit: true,
       enableCentFloat: Boolean(serverSettings.plugins.centFloat),
       floatStrategy: serverSettings.floatStrategy,
       maxFloatSteps: serverSettings.maxFloatSteps,
@@ -1315,7 +1560,7 @@ async function startServer() {
       return res.status(400).json({ code: -1, msg: alloc.errorMessage });
     }
 
-    const orderId = `DP${nowMs.toString().slice(-8)}${crypto.randomInt(10, 99)}`;
+    const orderId = generateOrderId(nowMs);
     const remarkCode = generate6DigitRemarkCode(serverOrders, nowMs);
     const approvalToken = signOrderApprovalToken(
       orderId,
@@ -1399,6 +1644,8 @@ async function startServer() {
       androidWebhookSecret: serverSettings.androidWebhookSecret,
       webhookReplayWindowSeconds: serverSettings.webhookReplayWindowSeconds,
       nowMs,
+      requireDeviceTxId: true,
+      rejectAmbiguousMatch: !serverSettings.plugins.centFloat,
     });
 
     securityAuditLogs = [result.auditEvent, ...securityAuditLogs].slice(0, 100);
@@ -1462,7 +1709,20 @@ async function startServer() {
   });
 
   app.post(['/api/v1/admin/bootstrap', '/api/v1/admin/auth/bootstrap'], (req, res) => {
+    const nowMsBoot = Date.now();
     const clientIp = extractClientIp(req);
+    const rateCheck = checkSlidingWindowRateLimit({
+      bucketMap: ipLoginRateLimitBuckets,
+      clientIp,
+      limitPerMinute: 5,
+      nowMs: nowMsBoot,
+    });
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        code: 429,
+        msg: `操作过于频繁，请 ${rateCheck.retryAfterSeconds} 秒后再试`,
+      });
+    }
     if (adminPasswordHash) {
       return res.status(400).json({
         code: 400,
@@ -1470,10 +1730,10 @@ async function startServer() {
       });
     }
     const password = String(req.body?.password || '').trim();
-    if (password.length < 6) {
+    if (password.length < 10) {
       return res.status(400).json({
         code: 400,
-        msg: '请设置至少 6 位的管理后台密码',
+        msg: '请设置至少 10 位的管理后台密码',
       });
     }
     adminPasswordHash = hashAdminPassword(password);
@@ -1598,6 +1858,9 @@ async function startServer() {
     const target = serverOrders.find((o) => o.id === req.params.id);
     if (!target) {
       return res.status(404).json({ code: 404, msg: '订单不存在' });
+    }
+    if (target.status === 'PAID') {
+      return res.status(400).json({ code: 400, msg: '已核销入账的订单不能驳回' });
     }
     const rejected: DoloPayOrder = {
       ...target,
@@ -1788,6 +2051,13 @@ async function startServer() {
       }
     }
 
+    if (body.email?.host?.trim()) {
+      const smtpCheck = validateSafeSmtpHost(body.email.host.trim());
+      if (!smtpCheck.ok) {
+        return res.status(400).json({ code: 400, msg: `SMTP 主机校验失败: ${smtpCheck.error}` });
+      }
+    }
+
     // Validate webhook URLs if provided
     if (body.feishu?.webhookUrl?.trim()) {
       const check = validateSafeOutboundUrl(body.feishu.webhookUrl.trim(), [
@@ -1889,10 +2159,7 @@ async function startServer() {
     async (req, res) => {
       const channelId = String(req.body?.channel || 'email') as ApprovalNotifierId;
       const baseUrl = resolveTrustedPublicBaseUrl();
-      const previewOrder = serverOrders[0];
-      const approvalUrl = previewOrder
-        ? buildOrderApprovalUrl(baseUrl, previewOrder)
-        : `${baseUrl}/approve`;
+      const approvalUrl = `${baseUrl}/approve?orderId=DP_TEST&token=test_preview`;
 
       const result = await sendSingleTestNotification(channelId, serverSettings, approvalUrl);
       return res.status(result.ok ? 200 : 400).json({
