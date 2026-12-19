@@ -1531,6 +1531,9 @@ async function startServer() {
       return res.status(401).json({ code: -1, msg: '易支付 MD5 签名校验失败' });
     }
 
+    const { updatedOrders: sweptEpayOrders } = sweepExpiredOrders(serverOrders, nowMs);
+    serverOrders = sweptEpayOrders;
+
     const channelMap: Record<string, PaymentChannel> = {
       alipay: 'alipay',
       wxpay: 'wechat',
@@ -1546,6 +1549,7 @@ async function startServer() {
       clientIp,
       existingOrders: serverOrders,
       maxPendingPerIp: serverSettings.maxPendingPerIp,
+      skipIpPendingLimit: true,
       enableCentFloat: Boolean(serverSettings.plugins.centFloat),
       floatStrategy: serverSettings.floatStrategy,
       maxFloatSteps: serverSettings.maxFloatSteps,
@@ -1854,6 +1858,9 @@ async function startServer() {
     const target = serverOrders.find((o) => o.id === req.params.id);
     if (!target) {
       return res.status(404).json({ code: 404, msg: '订单不存在' });
+    }
+    if (target.status === 'PAID') {
+      return res.status(400).json({ code: 400, msg: '已核销入账的订单不能驳回' });
     }
     const rejected: DoloPayOrder = {
       ...target,
