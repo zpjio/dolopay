@@ -480,10 +480,14 @@ export function computeDoloPaySignature(
   channel: PaymentChannel,
   amountYuan: string,
   timestamp: number,
-  secretKey: string
+  secretKey: string,
+  deviceTxId?: string
 ): string {
   const normalizedAmount = centsToYuan(yuanToCents(amountYuan));
-  const canonical = `channel=${channel}&amount=${normalizedAmount}&timestamp=${timestamp}`;
+  const tx = deviceTxId ? String(deviceTxId).trim() : '';
+  const canonical = tx
+    ? `channel=${channel}&amount=${normalizedAmount}&timestamp=${timestamp}&deviceTxId=${tx}`
+    : `channel=${channel}&amount=${normalizedAmount}&timestamp=${timestamp}`;
   return hmacSha256Hex(canonical, secretKey);
 }
 
@@ -620,7 +624,8 @@ export function buildMerchantWebhookEnvelope(params: {
   const targetUrl = order.notifyUrl || connectedApp?.notifyUrl || fallbackCallbackUrl;
   const secret = connectedApp?.appSecret || fallbackSecretKey;
   const appId = order.appId || connectedApp?.appId || 'app_default';
-  const ts = order.paidAt || nowMs;
+  // Always sign with fresh dispatch timestamp so manual/automatic retries pass downstream replay windows
+  const ts = nowMs;
 
   if (protocol === 'EPAY_COMPAT') {
     const epayParams: Record<string, string | number> = {
@@ -765,6 +770,7 @@ export function allocatePayableAmount(params: {
   clientIp: string;
   existingOrders: DoloPayOrder[];
   maxPendingPerIp: number;
+  skipIpPendingLimit?: boolean;
   enableCentFloat: boolean;
   floatStrategy?: FloatStrategy;
   maxFloatSteps?: number;
@@ -776,6 +782,7 @@ export function allocatePayableAmount(params: {
     clientIp,
     existingOrders,
     maxPendingPerIp,
+    skipIpPendingLimit = false,
     enableCentFloat,
     floatStrategy = 'EXACT_THEN_INCREMENT',
     maxFloatSteps = 15,
@@ -790,15 +797,17 @@ export function allocatePayableAmount(params: {
     };
   }
 
-  const activeFromIp = existingOrders.filter(
-    (o) => o.clientIp === clientIp && isOrderHoldingAmountLock(o, nowMs)
-  );
-  if (activeFromIp.length >= Math.max(1, maxPendingPerIp)) {
-    return {
-      ok: false,
-      errorCode: 'IP_RATE_LIMITED',
-      errorMessage: `当前设备待支付订单已达上限 (${maxPendingPerIp} 笔)，请完成支付或稍后再试`,
-    };
+  if (!skipIpPendingLimit) {
+    const activeFromIp = existingOrders.filter(
+      (o) => o.clientIp === clientIp && isOrderHoldingAmountLock(o, nowMs)
+    );
+    if (activeFromIp.length >= Math.max(1, maxPendingPerIp)) {
+      return {
+        ok: false,
+        errorCode: 'IP_RATE_LIMITED',
+        errorMessage: `当前设备待支付订单已达上限 (${maxPendingPerIp} 笔)，请完成支付或稍后再试`,
+      };
+    }
   }
 
   if (!enableCentFloat) {
@@ -855,6 +864,8 @@ export function processWebhookNotification(params: {
   androidWebhookSecret: string;
   webhookReplayWindowSeconds: number;
   nowMs: number;
+  requireDeviceTxId?: boolean;
+  rejectAmbiguousMatch?: boolean;
 }): {
   ok: boolean;
   matchedOrder?: DoloPayOrder;
@@ -863,12 +874,22 @@ export function processWebhookNotification(params: {
     | 'INVALID_SIGNATURE'
     | 'TIMESTAMP_EXPIRED'
     | 'DUPLICATE_TX_ID'
+    | 'MISSING_DEVICE_TX_ID'
+    | 'AMBIGUOUS_ORDER_MATCH'
     | 'NO_MATCHING_ORDER'
     | 'INVALID_AMOUNT';
   message: string;
   auditEvent: SecurityAuditEvent;
 } {
-  const { payload, orders, androidWebhookSecret, webhookReplayWindowSeconds, nowMs } = params;
+  const {
+    payload,
+    orders,
+    androidWebhookSecret,
+    webhookReplayWindowSeconds,
+    nowMs,
+    requireDeviceTxId = true,
+    rejectAmbiguousMatch = false,
+  } = params;
   const amountCents = yuanToCents(payload.amountYuan);
 
   if (!Number.isInteger(amountCents) || amountCents <= 0) {
@@ -907,14 +928,45 @@ export function processWebhookNotification(params: {
     };
   }
 
-  const expectedSign = computeDoloPaySignature(
+  const trimmedTxId = String(payload.deviceTxId || '').trim();
+  if (requireDeviceTxId && !trimmedTxId) {
+    return {
+      ok: false,
+      updatedOrders: orders,
+      errorCode: 'MISSING_DEVICE_TX_ID',
+      message: '缺少 deviceTxId 幂等流水号，已拒绝自动核销',
+      auditEvent: {
+        id: `sec_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowMs,
+        level: 'WARN',
+        eventType: 'SIGNATURE_REJECTED',
+        clientIp: payload.deviceName || 'android-listener',
+        summary: `拦截缺少 deviceTxId 的安卓监听通知 (${payload.channel} ¥${centsToYuan(amountCents)})`,
+      },
+    };
+  }
+
+  const expectedSignV1 = computeDoloPaySignature(
     payload.channel,
     centsToYuan(amountCents),
     payload.timestamp,
     androidWebhookSecret
   );
+  const expectedSignV2 = trimmedTxId
+    ? computeDoloPaySignature(
+        payload.channel,
+        centsToYuan(amountCents),
+        payload.timestamp,
+        androidWebhookSecret,
+        trimmedTxId
+      )
+    : '';
 
-  if (!constantTimeEqual(payload.sign, expectedSign)) {
+  const signValid =
+    (expectedSignV2 && constantTimeEqual(payload.sign, expectedSignV2)) ||
+    constantTimeEqual(payload.sign, expectedSignV1);
+
+  if (!signValid) {
     return {
       ok: false,
       updatedOrders: orders,
@@ -967,6 +1019,23 @@ export function processWebhookNotification(params: {
       }
       return b.createdAt - a.createdAt;
     });
+
+  if (rejectAmbiguousMatch && candidates.length > 1) {
+    return {
+      ok: false,
+      updatedOrders: orders,
+      errorCode: 'AMBIGUOUS_ORDER_MATCH',
+      message: `渠道 [${payload.channel}] 金额 ¥${centsToYuan(amountCents)} 存在 ${candidates.length} 笔并发待付订单，已拒绝模糊自动核销，请人工核对口令`,
+      auditEvent: {
+        id: `sec_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowMs,
+        level: 'WARN',
+        eventType: 'WEBHOOK_VERIFIED',
+        clientIp: payload.deviceName || 'android-listener',
+        summary: `拦截存在 ${candidates.length} 笔同金额待付单的模糊自动核销 (${payload.channel} ¥${centsToYuan(amountCents)})`,
+      },
+    };
+  }
 
   const target = candidates[0];
   if (!target) {

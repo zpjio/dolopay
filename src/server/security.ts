@@ -5,6 +5,7 @@
 
 import crypto from 'crypto';
 import net from 'net';
+import dns from 'dns';
 import path from 'path';
 
 export interface StoredPasswordHash {
@@ -218,4 +219,113 @@ export function escapeHtml(raw: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+
+  // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (net.isIP(mapped) === 4) {
+      return isPrivateOrReservedIp(mapped);
+    }
+    return true;
+  }
+
+  const ipVer = net.isIP(ip);
+  if (ipVer === 4) {
+    const parts = ip.split('.').map(Number);
+    const [a, b] = [parts[0], parts[1]];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+
+  if (ipVer === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    const firstHextet = ip.split(':')[0];
+    const val = parseInt(firstHextet || '0', 16);
+    if (Number.isNaN(val)) return true;
+    // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+    if ((val & 0xfe00) === 0xfc00) return true;
+    if ((val & 0xffc0) === 0xfe80) return true;
+    if ((val & 0xff00) === 0xff00) return true;
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * 在发起外联 HTTP 请求前执行 DNS 解析校验，防御 DNS Rebinding / 内网域名指向私网地址的 SSRF
+ */
+export async function assertSafeOutboundDns(
+  url: URL
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const bareHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(bareHost)) {
+    if (isPrivateOrReservedIp(bareHost)) {
+      return { ok: false, error: '安全限制：禁止向私网、环回或保留 IP 地址发起回调请求' };
+    }
+    return { ok: true };
+  }
+
+  try {
+    const records = await dns.promises.lookup(bareHost, { all: true, verbatim: true });
+    if (!records || records.length === 0) {
+      return { ok: false, error: '回调域名 DNS 解析无结果' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return {
+          ok: false,
+          error: '安全限制：回调域名解析到私网、环回或保留 IP 地址，已拦截请求',
+        };
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: '回调域名 DNS 解析失败' };
+  }
+}
+
+/**
+ * 校验 SMTP 主机名，阻止配置本机或私网地址进行内网探测
+ */
+export function validateSafeSmtpHost(
+  rawHost: string
+): { ok: true; host: string } | { ok: false; error: string } {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { ok: false, error: 'SMTP 主机不能为空' };
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.includes('/') ||
+    host.includes(' ')
+  ) {
+    return { ok: false, error: '安全限制：禁止将本机或内网域名配置为 SMTP 服务器' };
+  }
+  if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+    return { ok: false, error: '安全限制：禁止将私网或环回 IP 配置为 SMTP 服务器' };
+  }
+  return { ok: true, host };
+}
+
+export function escapeMarkdown(raw: string): string {
+  return String(raw || '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/([\\`*_\[\]()~#><])/g, '\\$1');
 }

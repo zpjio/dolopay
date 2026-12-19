@@ -31,9 +31,12 @@ import {
 } from './dolopayEngine';
 import { resolvePluginStates } from './pluginRegistry';
 import {
+  escapeMarkdown,
+  isPrivateOrReservedIp,
   sanitizeOriginFromHeaders,
   validateSafeHttpUrl,
   validateSafeOutboundUrl,
+  validateSafeSmtpHost,
 } from '../server/security';
 
 function createDummyOrder(overrides: Partial<DoloPayOrder>): DoloPayOrder {
@@ -272,4 +275,139 @@ test('sweepExpiredOrders, rate limiter, EPay compat envelope, and metrics work a
 
   const { sign } = computeCanonicalOpenApiSign({ appId: 'dolopay_main', amount: '10.00' }, 'sec', 'HMAC-SHA256');
   assert.equal(sign.length, 64);
+});
+
+test('buildMerchantWebhookEnvelope always uses fresh nowMs timestamp for retries', () => {
+  const paidAt = 1_700_000_000_000;
+  const retryNow = paidAt + 900_000; // 15 minutes later
+  const app: ConnectedApp = {
+    id: 'app_xqx',
+    name: 'XiangqiX',
+    appId: 'dp_xqx',
+    appSecret: 'sec_xqx_test',
+    protocol: 'DOLOPAY_REST_V1',
+    notifyUrl: 'https://api.xiangqix.com/v1/webhooks/dolopay',
+    returnUrl: 'https://xiangqix.com/billing',
+    enabled: true,
+    totalOrders: 0,
+    totalPaidCents: 0,
+    createdAt: paidAt - 10_000,
+  };
+  const paidOrder = createDummyOrder({
+    appId: 'dp_xqx',
+    status: 'PAID',
+    paidAt,
+  });
+  const env = buildMerchantWebhookEnvelope({
+    order: paidOrder,
+    connectedApp: app,
+    fallbackCallbackUrl: app.notifyUrl,
+    fallbackSecretKey: app.appSecret,
+    nowMs: retryNow,
+  });
+  assert.equal(env.body.timestamp, retryNow);
+  assert.equal(env.headers['X-DoloPay-Timestamp'], String(retryNow));
+});
+
+test('allocatePayableAmount bypasses per-IP pending cap when skipIpPendingLimit is true', () => {
+  const now = 1_700_000_000_000;
+  const existingOrders = Array.from({ length: 5 }, (_, i) =>
+    createDummyOrder({
+      id: `DP_${i}`,
+      clientIp: '10.0.0.99',
+      actualAmountCents: 1000,
+      expiresAt: now + 60_000,
+    })
+  );
+
+  const blocked = allocatePayableAmount({
+    channel: 'alipay',
+    nominalAmountCents: 1000,
+    clientIp: '10.0.0.99',
+    existingOrders,
+    maxPendingPerIp: 5,
+    enableCentFloat: false,
+    nowMs: now,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.errorCode, 'IP_RATE_LIMITED');
+
+  const allowed = allocatePayableAmount({
+    channel: 'alipay',
+    nominalAmountCents: 1000,
+    clientIp: '10.0.0.99',
+    existingOrders,
+    maxPendingPerIp: 5,
+    skipIpPendingLimit: true,
+    enableCentFloat: false,
+    nowMs: now,
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.actualAmountCents, 1000);
+});
+
+test('Android webhook requires deviceTxId, supports v2 signature, and rejects ambiguous matches', () => {
+  const now = 1_700_000_000_000;
+  const secret = 'android_test_secret';
+  const twoOrders: DoloPayOrder[] = [
+    createDummyOrder({ id: 'DP_A', channel: 'alipay', actualAmountCents: 1000, expiresAt: now + 60_000 }),
+    createDummyOrder({ id: 'DP_B', channel: 'alipay', actualAmountCents: 1000, expiresAt: now + 60_000 }),
+  ];
+
+  // Missing deviceTxId is rejected
+  const v1Sign = computeDoloPaySignature('alipay', '10.00', now, secret);
+  const missingTxRes = processWebhookNotification({
+    payload: { channel: 'alipay', amountYuan: '10.00', timestamp: now, deviceTxId: '', sign: v1Sign },
+    orders: [twoOrders[0]],
+    androidWebhookSecret: secret,
+    webhookReplayWindowSeconds: 300,
+    nowMs: now,
+  });
+  assert.equal(missingTxRes.ok, false);
+  assert.equal(missingTxRes.errorCode, 'MISSING_DEVICE_TX_ID');
+
+  // Ambiguous match rejected when rejectAmbiguousMatch=true
+  const v2Sign = computeDoloPaySignature('alipay', '10.00', now, secret, 'TX_AMB_1');
+  const ambRes = processWebhookNotification({
+    payload: { channel: 'alipay', amountYuan: '10.00', timestamp: now, deviceTxId: 'TX_AMB_1', sign: v2Sign },
+    orders: twoOrders,
+    androidWebhookSecret: secret,
+    webhookReplayWindowSeconds: 300,
+    nowMs: now,
+    rejectAmbiguousMatch: true,
+  });
+  assert.equal(ambRes.ok, false);
+  assert.equal(ambRes.errorCode, 'AMBIGUOUS_ORDER_MATCH');
+
+  // v2 signature succeeds on unique order
+  const okV2 = processWebhookNotification({
+    payload: { channel: 'alipay', amountYuan: '10.00', timestamp: now, deviceTxId: 'TX_OK_2', sign: computeDoloPaySignature('alipay', '10.00', now, secret, 'TX_OK_2') },
+    orders: [twoOrders[0]],
+    androidWebhookSecret: secret,
+    webhookReplayWindowSeconds: 300,
+    nowMs: now,
+    rejectAmbiguousMatch: true,
+  });
+  assert.equal(okV2.ok, true);
+  assert.equal(okV2.matchedOrder?.id, 'DP_A');
+});
+
+test('security helpers validate private IPs, SMTP hosts, and escape Markdown', () => {
+  assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('10.0.0.5'), true);
+  assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedIp('::1'), true);
+  assert.equal(isPrivateOrReservedIp('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('fc00::1'), true);
+  assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+  assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+
+  assert.equal(validateSafeSmtpHost('smtp.qq.com').ok, true);
+  assert.equal(validateSafeSmtpHost('localhost').ok, false);
+  assert.equal(validateSafeSmtpHost('127.0.0.1').ok, false);
+  assert.equal(validateSafeSmtpHost('192.168.1.10').ok, false);
+
+  const escaped = escapeMarkdown('[click](https://evil.com)\n**bold**');
+  assert.equal(escaped.includes('\n'), false);
+  assert.equal(escaped.includes('\\[click\\]'), true);
 });

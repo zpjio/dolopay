@@ -15,7 +15,13 @@ import {
   type NotificationDeliveryLog,
 } from '../core/dolopayEngine';
 import { CHANNEL_META } from '../core/seedData';
-import { escapeHtml, validateSafeOutboundUrl } from './security';
+import {
+  assertSafeOutboundDns,
+  escapeHtml,
+  escapeMarkdown,
+  validateSafeOutboundUrl,
+  validateSafeSmtpHost,
+} from './security';
 
 export interface ApprovalNotificationContext {
   order: DoloPayOrder;
@@ -84,6 +90,8 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
       Boolean(s.email.host.trim() && s.email.user.trim() && s.email.pass.trim() && s.email.adminTo.trim()),
     send: async (settings, ctx) => {
       const { email } = settings;
+      const smtpHostCheck = validateSafeSmtpHost(email.host);
+      if (!smtpHostCheck.ok) throw new Error(smtpHostCheck.error);
       const transporter = nodemailer.createTransport({
         host: email.host.trim(),
         port: Number(email.port) || 465,
@@ -164,6 +172,8 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
         'open.larksuite.com',
       ]);
       if (!check.ok) throw new Error(check.error);
+      const dnsCheck = await assertSafeOutboundDns(check.url);
+      if (!dnsCheck.ok) throw new Error(dnsCheck.error);
 
       const amountYuan = centsToYuan(ctx.order.actualAmountCents);
       const chName = CHANNEL_META[ctx.order.channel].shortName;
@@ -206,7 +216,7 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
               tag: 'div',
               text: {
                 tag: 'lark_md',
-                content: `**商品项目**：${ctx.order.productTitle}\n**付款人**：${ctx.order.payerNickName} (${ctx.order.payerEmail || '未填邮箱'})\n**买家留言**：${ctx.order.payerMessage || '无'}`,
+                content: `**商品项目**：${escapeMarkdown(ctx.order.productTitle)}\n**付款人**：${escapeMarkdown(ctx.order.payerNickName)} (${escapeMarkdown(ctx.order.payerEmail || '未填邮箱')})\n**买家留言**：${escapeMarkdown(ctx.order.payerMessage || '无')}`,
               },
             },
             { tag: 'hr' },
@@ -265,6 +275,8 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
     send: async (settings, ctx) => {
       const check = validateSafeOutboundUrl(settings.dingtalk.webhookUrl, ['oapi.dingtalk.com']);
       if (!check.ok) throw new Error(check.error);
+      const dnsCheck = await assertSafeOutboundDns(check.url);
+      if (!dnsCheck.ok) throw new Error(dnsCheck.error);
 
       const signedUrl = buildDingTalkSignedUrl(check.url.toString(), settings.dingtalk.secret);
       const amountYuan = centsToYuan(ctx.order.actualAmountCents);
@@ -279,10 +291,10 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
             `### ${titlePrefix}DoloPay 收款待核销提醒`,
             `- **实付金额**：¥${amountYuan}（${chName}）`,
             `- **6位付款口令**：\`${ctx.order.remarkCode}\``,
-            `- **商品项目**：${ctx.order.productTitle}`,
-            `- **订单编号**：${ctx.order.id}`,
-            `- **付款人**：${ctx.order.payerNickName} (${ctx.order.payerEmail || '未填'})`,
-            `- **留言**：${ctx.order.payerMessage || '无'}`,
+            `- **商品项目**：${escapeMarkdown(ctx.order.productTitle)}`,
+            `- **订单编号**：${escapeMarkdown(ctx.order.id)}`,
+            `- **付款人**：${escapeMarkdown(ctx.order.payerNickName)} (${escapeMarkdown(ctx.order.payerEmail || '未填')})`,
+            `- **留言**：${escapeMarkdown(ctx.order.payerMessage || '无')}`,
             '',
             '请核对手机收款账单后点击下方按钮进入确认页。',
           ].join('\n\n'),
@@ -317,6 +329,8 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
     send: async (settings, ctx) => {
       const check = validateSafeOutboundUrl(settings.bark.pushUrl);
       if (!check.ok) throw new Error(check.error);
+      const dnsCheck = await assertSafeOutboundDns(check.url);
+      if (!dnsCheck.ok) throw new Error(dnsCheck.error);
 
       const amountYuan = centsToYuan(ctx.order.actualAmountCents);
       const chName = CHANNEL_META[ctx.order.channel].shortName;
@@ -509,6 +523,11 @@ export async function sendBuyerReceiptEmailIfConfigured(
   ) {
     return;
   }
+  const smtpHostCheck = validateSafeSmtpHost(email.host);
+  if (!smtpHostCheck.ok) {
+    console.warn('[DoloPay] Buyer receipt skipped due to unsafe SMTP host:', smtpHostCheck.error);
+    return;
+  }
   try {
     const transporter = nodemailer.createTransport({
       host: email.host.trim(),
@@ -546,6 +565,10 @@ export async function dispatchMerchantWebhook(params: {
   const check = validateSafeOutboundUrl(targetUrl);
   if (!check.ok) {
     return { status: 'FAILED', responseText: `回调地址未通过安全校验: ${check.error}` };
+  }
+  const dnsCheck = await assertSafeOutboundDns(check.url);
+  if (!dnsCheck.ok) {
+    return { status: 'FAILED', responseText: `回调地址 DNS 安全校验未通过: ${dnsCheck.error}` };
   }
 
   const envelope = buildMerchantWebhookEnvelope({
