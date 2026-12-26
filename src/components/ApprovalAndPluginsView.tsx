@@ -7,23 +7,23 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
-  Eye,
-  EyeOff,
+  KeyRound,
   Loader2,
   Plus,
   RefreshCw,
   Save,
   Send,
+  ShieldAlert,
 } from 'lucide-react';
-import {
-  maskSensitiveSecret,
-  type ApprovalNotifierId,
-  type FloatStrategy,
-  type GatewaySettings,
-  type IntegrationProtocol,
-} from '../core/dolopayEngine';
+import { isMaskedSecret, MASKED_SECRET_SENTINEL, maskSensitiveSecret } from '../shared/format';
+import type {
+  ApprovalNotifierId,
+  FloatStrategy,
+  GatewaySettings,
+  IntegrationProtocol,
+} from '../shared/types';
 import type { OptionalPluginId } from '../core/pluginRegistry';
-import { PROTOCOL_META, SMTP_PRESETS } from '../core/seedData';
+import { PROTOCOL_META, SMTP_PRESETS } from '../shared/constants';
 import type { AdminStatePayload } from '../types/api';
 
 interface ApprovalAndPluginsViewProps {
@@ -35,12 +35,22 @@ interface ApprovalAndPluginsViewProps {
     protocol: IntegrationProtocol;
     notifyUrl: string;
     returnUrl: string;
-  }) => Promise<{ ok: boolean; msg: string }>;
+  }) => Promise<{ ok: boolean; msg: string; appSecret?: string; appId?: string }>;
   onUpdateApp: (
     id: string,
     patch: { notifyUrl?: string; returnUrl?: string; enabled?: boolean }
   ) => Promise<{ ok: boolean; msg: string }>;
-  onRotateAppSecret: (id: string) => Promise<{ ok: boolean; msg: string }>;
+  onRotateAppSecret: (id: string) => Promise<{ ok: boolean; msg: string; appSecret?: string }>;
+  onChangePassword: (
+    currentPassword: string,
+    newPassword: string
+  ) => Promise<{ ok: boolean; msg: string }>;
+}
+
+const MASKED_PLACEHOLDER = '已安全保存（留空保持不变，输入新值将覆盖）';
+
+function secretInputValue(val: string): string {
+  return isMaskedSecret(val) ? '' : val;
 }
 
 export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
@@ -50,6 +60,7 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   onCreateApp,
   onUpdateApp,
   onRotateAppSecret,
+  onChangePassword,
 }) => {
   const [settings, setSettings] = useState<GatewaySettings>(adminState.settings);
   const [savingAll, setSavingAll] = useState(false);
@@ -59,14 +70,23 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     Partial<Record<ApprovalNotifierId, { ok: boolean; text: string }>>
   >({});
 
-  const [revealSecrets, setRevealSecrets] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // One-time revealed secret after creation or rotation
+  const [oneTimeSecret, setOneTimeSecret] = useState<{ label: string; value: string } | null>(null);
 
   // Default primary REST app editing state
   const primaryApp = adminState.connectedApps[0];
   const [primaryNotifyUrl, setPrimaryNotifyUrl] = useState(primaryApp?.notifyUrl || '');
   const [primaryReturnUrl, setPrimaryReturnUrl] = useState(primaryApp?.returnUrl || '');
   const [appFeedback, setAppFeedback] = useState<string | null>(null);
+
+  // Admin password change state
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmNewPwd, setConfirmNewPwd] = useState('');
+  const [pwdSubmitting, setPwdSubmitting] = useState(false);
+  const [pwdFeedback, setPwdFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setSettings(adminState.settings);
@@ -127,23 +147,49 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     await handleSave(nextSettings);
   };
 
+  const handlePasswordChangeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdFeedback(null);
+    if (newPwd.trim().length < 10) {
+      setPwdFeedback({ ok: false, text: '新管理员口令不能少于 10 位' });
+      return;
+    }
+    if (newPwd !== confirmNewPwd) {
+      setPwdFeedback({ ok: false, text: '两次输入的新口令不一致' });
+      return;
+    }
+    setPwdSubmitting(true);
+    try {
+      const res = await onChangePassword(currentPwd, newPwd);
+      setPwdFeedback({ ok: res.ok, text: res.msg });
+      if (res.ok) {
+        setCurrentPwd('');
+        setNewPwd('');
+        setConfirmNewPwd('');
+      }
+    } finally {
+      setPwdSubmitting(false);
+    }
+  };
+
   const activeBaseUrl = settings.publicBaseUrl.trim() || adminState.detectedBaseUrl;
   const activeCoreNotifiersCount = [
     settings.email.enabled,
     settings.feishu.enabled,
     settings.dingtalk.enabled,
+    settings.wecom?.enabled,
   ].filter(Boolean).length;
 
   return (
     <div className="space-y-8">
       {/* =================================================================== */}
-      {/* SECTION 1: Core Default Approval Channels (Email + Feishu + DingTalk) */}
+      {/* SECTION 1: Core Default Approval Channels (Email / Feishu / DingTalk / WeCom) */}
       {/* =================================================================== */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 pb-3 border-b border-slate-200">
           <div>
             <h1 className="text-lg font-bold text-slate-900">
-              默认核心审批通道（邮件 / 飞书 / 钉钉）
+              默认核心审批通道（邮件 / 飞书 / 钉钉 / 企业微信）
             </h1>
             <p className="text-xs text-slate-600 mt-1">
               默认开启零风险的轻量审批方案：可单选也可同时勾选多个通道并发推送，点击通知里的签名链接即可在手机端一键核销（当前已开启 {activeCoreNotifiersCount} 个默认通道）
@@ -207,8 +253,8 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
           </div>
         </div>
 
-        {/* 3 Core Default Approval Cards */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+        {/* 4 Core Default Approval Cards (2x2 Grid) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
           {/* Card A: Email SMTP */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
@@ -311,11 +357,19 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">SMTP 授权码 / 密码 (SMTP_PASS)</label>
                 <input
                   type="password"
-                  value={settings.email.pass}
+                  value={secretInputValue(settings.email.pass)}
                   onChange={(e) =>
-                    setSettings({ ...settings, email: { ...settings.email, pass: e.target.value } })
+                    setSettings({
+                      ...settings,
+                      email: {
+                        ...settings.email,
+                        pass: e.target.value === '' && isMaskedSecret(adminState.settings.email.pass)
+                          ? MASKED_SECRET_SENTINEL
+                          : e.target.value,
+                      },
+                    })
                   }
-                  placeholder="填入邮箱 16 位授权码"
+                  placeholder={isMaskedSecret(settings.email.pass) ? MASKED_PLACEHOLDER : '填入邮箱 16 位授权码'}
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -426,14 +480,19 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
                 </label>
                 <input
                   type="password"
-                  value={settings.feishu.secret}
+                  value={secretInputValue(settings.feishu.secret)}
                   onChange={(e) =>
                     setSettings({
                       ...settings,
-                      feishu: { ...settings.feishu, secret: e.target.value },
+                      feishu: {
+                        ...settings.feishu,
+                        secret: e.target.value === '' && isMaskedSecret(adminState.settings.feishu.secret)
+                          ? MASKED_SECRET_SENTINEL
+                          : e.target.value,
+                      },
                     })
                   }
-                  placeholder="未开启签名校验请留空"
+                  placeholder={isMaskedSecret(settings.feishu.secret) ? MASKED_PLACEHOLDER : '未开启签名校验请留空'}
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -523,14 +582,19 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
                 </label>
                 <input
                   type="password"
-                  value={settings.dingtalk.secret}
+                  value={secretInputValue(settings.dingtalk.secret)}
                   onChange={(e) =>
                     setSettings({
                       ...settings,
-                      dingtalk: { ...settings.dingtalk, secret: e.target.value },
+                      dingtalk: {
+                        ...settings.dingtalk,
+                        secret: e.target.value === '' && isMaskedSecret(adminState.settings.dingtalk.secret)
+                          ? MASKED_SECRET_SENTINEL
+                          : e.target.value,
+                      },
                     })
                   }
-                  placeholder="SECxxxxxxxxxxxxxxxx"
+                  placeholder={isMaskedSecret(settings.dingtalk.secret) ? MASKED_PLACEHOLDER : 'SECxxxxxxxxxxxxxxxx'}
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -569,8 +633,117 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
               保存并发送测试卡片
             </button>
           </div>
+
+          {/* Card D: WeCom Bot */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">4. 企业微信群机器人审批</h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  微信原生推送，手机端零切换直接核销
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.wecom?.enabled)}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      wecom: { ...(settings.wecom || { webhookUrl: '' }), enabled: e.target.checked },
+                    })
+                  }
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                启用
+              </label>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  企业微信 Webhook 地址 (WECOM_WEBHOOK_URL)
+                </label>
+                <input
+                  type="url"
+                  value={settings.wecom?.webhookUrl || ''}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      wecom: { ...(settings.wecom || { enabled: false }), webhookUrl: e.target.value },
+                    })
+                  }
+                  placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 leading-relaxed space-y-1">
+                <div className="font-semibold text-slate-800">30 秒获取步骤：</div>
+                <div>1. 在企业微信建一个个人收款群（可同步在微信内接收提醒）；</div>
+                <div>2. 群设置 → 群机器人 → 添加机器人 → 复制 Webhook 地址；</div>
+                <div>3. 粘贴到上方并点击下方测试即可收到 Markdown 审批通知。</div>
+              </div>
+            </div>
+
+            {testResults.wecom && (
+              <div
+                className={`p-2.5 rounded-lg text-[11px] border ${
+                  testResults.wecom.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {testResults.wecom.text}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={testingChannel !== null}
+              onClick={() => void handleSaveAndTest('wecom')}
+              className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              {testingChannel === 'wecom' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              保存并发送测试消息
+            </button>
+          </div>
         </div>
       </section>
+
+      {/* One-time Secret Banner */}
+      {oneTimeSecret && (
+        <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>{oneTimeSecret.label}（仅此一次完整明文展示，请立即复制保存）</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOneTimeSecret(null)}
+              className="text-xs text-amber-800 hover:underline cursor-pointer"
+            >
+              我已保存，关闭
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2 bg-white border border-amber-200 rounded-lg px-3 py-2 font-mono text-xs text-slate-900">
+            <span className="break-all select-all">{oneTimeSecret.value}</span>
+            <button
+              type="button"
+              onClick={() => handleCopy(oneTimeSecret.value, 'onetime')}
+              className="text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              {copiedKey === 'onetime' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === 'onetime' ? '已复制' : '复制密钥'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* =================================================================== */}
       {/* SECTION 2: Core REST Open API Integration */}
@@ -581,17 +754,9 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900">自有网站 REST API 接入（核心内置）</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                只需 1 个下单接口 + 1 个签名回调即可把 DoloPay 嵌入您的个人网站或独立 SaaS
+                只需 1 个下单接口 + 1 个签名回调即可把 DoloPay 嵌入您的个人网站或独立 SaaS（后台列表仅显示密钥掩码，点击重置可生成并一次性复制新密钥）
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setRevealSecrets(!revealSecrets)}
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-              {revealSecrets ? '隐藏密钥' : '显示明文密钥'}
-            </button>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -613,30 +778,25 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
                   <div className="text-slate-500">AppSecret (HMAC-SHA256)</div>
                   <div className="font-mono font-semibold text-slate-900 mt-1 flex items-center justify-between gap-2">
-                    <span className="truncate">
-                      {revealSecrets ? primaryApp.appSecret : maskSensitiveSecret(primaryApp.appSecret)}
-                    </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(primaryApp.appSecret, 'secret')}
-                        className="text-blue-600 cursor-pointer"
-                        title="复制密钥"
-                      >
-                        {copiedKey === 'secret' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await onRotateAppSecret(primaryApp.id);
-                          setAppFeedback(res.msg);
-                        }}
-                        className="text-slate-500 hover:text-slate-900 cursor-pointer"
-                        title="重置密钥"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    <span className="truncate">{maskSensitiveSecret(primaryApp.appSecret)}</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await onRotateAppSecret(primaryApp.id);
+                        setAppFeedback(res.msg);
+                        if (res.ok && res.appSecret) {
+                          setOneTimeSecret({
+                            label: `${primaryApp.name} (${primaryApp.appId}) 新 AppSecret`,
+                            value: res.appSecret,
+                          });
+                        }
+                      }}
+                      className="text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      title="重置并一次性查看新密钥"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>重置</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -832,14 +992,20 @@ Content-Type: application/json
                 <label className="block text-xs font-medium text-slate-700 mb-1">Bot Token (TELEGRAM_BOT_TOKEN)</label>
                 <input
                   type="password"
-                  value={settings.telegram.botToken}
+                  value={secretInputValue(settings.telegram.botToken)}
                   onChange={(e) =>
                     setSettings({
                       ...settings,
-                      telegram: { ...settings.telegram, botToken: e.target.value },
+                      telegram: {
+                        ...settings.telegram,
+                        botToken:
+                          e.target.value === '' && isMaskedSecret(adminState.settings.telegram.botToken)
+                            ? MASKED_SECRET_SENTINEL
+                            : e.target.value,
+                      },
                     })
                   }
-                  placeholder="123456789:AAH..."
+                  placeholder={isMaskedSecret(settings.telegram.botToken) ? MASKED_PLACEHOLDER : '123456789:AAH...'}
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -936,6 +1102,12 @@ Content-Type: application/json
                     returnUrl: '',
                   });
                   setAppFeedback(res.msg);
+                  if (res.ok && res.appSecret) {
+                    setOneTimeSecret({
+                      label: `${newAppName} (${res.appId || ''}) 初始 AppSecret`,
+                      value: res.appSecret,
+                    });
+                  }
                 }}
                 className="py-2 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
@@ -953,16 +1125,25 @@ Content-Type: application/json
                       <span className="text-slate-400 mx-1.5">·</span>
                       <span className="text-slate-600">{PROTOCOL_META[app.protocol].shortName}</span>
                       <div className="font-mono text-[11px] text-slate-500 mt-0.5">
-                        PID/AppID: {app.appId} · KEY:{' '}
-                        {revealSecrets ? app.appSecret : maskSensitiveSecret(app.appSecret)}
+                        PID/AppID: {app.appId} · KEY: {maskSensitiveSecret(app.appSecret)}
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleCopy(`PID=${app.appId}\nKEY=${app.appSecret}`, app.id)}
-                      className="text-blue-600 hover:underline cursor-pointer shrink-0"
+                      onClick={async () => {
+                        const res = await onRotateAppSecret(app.id);
+                        setAppFeedback(res.msg);
+                        if (res.ok && res.appSecret) {
+                          setOneTimeSecret({
+                            label: `${app.name} (${app.appId}) 新密钥`,
+                            value: res.appSecret,
+                          });
+                        }
+                      }}
+                      className="text-blue-600 hover:underline cursor-pointer shrink-0 inline-flex items-center gap-1"
                     >
-                      {copiedKey === app.id ? '已复制凭证' : '复制 PID & KEY'}
+                      <RefreshCw className="w-3 h-3" />
+                      重置并复制密钥
                     </button>
                   </div>
                 ))}
@@ -992,11 +1173,18 @@ Content-Type: application/json
                     监听端 HMAC-SHA256 签名密钥 (DOLOPAY_ANDROID_SECRET)
                   </label>
                   <input
-                    type={revealSecrets ? 'text' : 'password'}
-                    value={settings.androidWebhookSecret}
+                    type="password"
+                    value={secretInputValue(settings.androidWebhookSecret)}
                     onChange={(e) =>
-                      setSettings({ ...settings, androidWebhookSecret: e.target.value })
+                      setSettings({
+                        ...settings,
+                        androidWebhookSecret:
+                          e.target.value === '' && isMaskedSecret(adminState.settings.androidWebhookSecret)
+                            ? MASKED_SECRET_SENTINEL
+                            : e.target.value,
+                      })
                     }
+                    placeholder={isMaskedSecret(settings.androidWebhookSecret) ? MASKED_PLACEHOLDER : '输入自定义强密钥'}
                     className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -1061,6 +1249,75 @@ Content-Type: application/json
             >
               保存分位浮动策略
             </button>
+          </div>
+        )}
+      </section>
+
+      {/* =================================================================== */}
+      {/* SECTION 4: Admin Password Rotation */}
+      {/* =================================================================== */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+          <KeyRound className="w-4 h-4 text-slate-700" />
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">修改管理后台口令</h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              修改后将自动轮换会话签名密钥，其他设备上已登录的旧会话将立即失效
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handlePasswordChangeSubmit} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">当前口令</label>
+            <input
+              type="password"
+              value={currentPwd}
+              onChange={(e) => setCurrentPwd(e.target.value)}
+              placeholder="输入当前管理员口令"
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">新口令（至少 10 位）</label>
+            <input
+              type="password"
+              value={newPwd}
+              onChange={(e) => setNewPwd(e.target.value)}
+              placeholder="输入新强口令"
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">确认新口令</label>
+            <input
+              type="password"
+              value={confirmNewPwd}
+              onChange={(e) => setConfirmNewPwd(e.target.value)}
+              placeholder="再次输入新口令"
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={pwdSubmitting}
+            className="py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            {pwdSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+            更新口令
+          </button>
+        </form>
+
+        {pwdFeedback && (
+          <div
+            role="status"
+            className={`p-2.5 rounded-lg text-xs border ${
+              pwdFeedback.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-700'
+            }`}
+          >
+            {pwdFeedback.text}
           </div>
         )}
       </section>

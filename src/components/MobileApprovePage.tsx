@@ -5,8 +5,8 @@
 
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
-import type { PaymentChannel, OrderStatus } from '../core/dolopayEngine';
-import { CHANNEL_META } from '../core/seedData';
+import type { PaymentChannel, OrderStatus } from '../shared/types';
+import { CHANNEL_META } from '../shared/constants';
 
 interface InspectedApprovalOrder {
   orderId: string;

@@ -5,8 +5,8 @@
 
 import React, { useEffect, useState } from 'react';
 import { FolderOpen, ImageOff, Loader2, QrCode, Save, Trash2, Upload } from 'lucide-react';
-import type { PaymentChannel } from '../core/dolopayEngine';
-import { CHANNEL_META } from '../core/seedData';
+import type { PaymentChannel } from '../shared/types';
+import { CHANNEL_META } from '../shared/constants';
 import type { AdminStatePayload, QrSlotWithImage } from '../types/api';
 
 function buildSampleQrPngDataUrl(channel: PaymentChannel): string {
