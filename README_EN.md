@@ -27,24 +27,25 @@ Ships clean and minimal out of the box with **Email (SMTP) / Feishu / DingTalk /
 Independent developers typically process a handful to a few dozen orders per day. Running an idle Android notification-listener phone adds reliability headaches and platform risk. DoloPay v3 solves this with a clean two-layer design:
 
 - **Default Core (On Out of the Box)**:
-  - **Channels**: Personal Alipay + WeChat Pay (supports Admin UI image upload OR dropping files into `public/qrcodes/`).
-  - **Reconciliation**: Exact order amount + 6-digit remark code + **SSE real-time cashier updates** (automatic 3s polling fallback).
-  - **Approval Channels**: Real **Email (SMTP)**, **Feishu Custom Bot**, **DingTalk Custom Bot**, and **WeCom Custom Bot** — enable one or fire all concurrently.
+  - **Channels**: Personal Alipay + WeChat Pay (drag-and-drop / click upload in Admin UI OR drop images into `public/qrcodes/`).
+  - **Reconciliation**: Exact order amount + 6-digit remark code + **3-step checkout progress indicator** + **SSE real-time cashier updates** (automatic 3s polling fallback) + structured digital receipt upon approval.
+  - **Approval Channels**: Real **Email (SMTP)**, **Feishu Custom Bot**, **DingTalk Custom Bot**, and **WeCom Custom Bot** — accordion setup with one-click test delivery; enable one or fire all concurrently.
   - **Mobile Confirmation Page**: Every notification links to a mobile-first HMAC-signed page (`/approve?orderId=...&token=...`) using two-step `GET` inspect + `POST` decide to prevent email/IM link prefetchers from auto-approving orders.
+  - **Admin Console**: Interactive KPI filter cards, server-side paginated order ledger, one-click copy with Toast feedback, and a global top-right **Admin avatar menu** for rotating passwords or signing out from any tab.
   - **Persistence**: Built-in **SQLite WAL** (`node:sqlite` on Node `>= 22.5`, unlimited orders, automatic legacy JSON migration) with atomic JSON + separated secrets fallback on Node 20, plus optional **AES-256-GCM** encryption at rest via `DOLOPAY_MASTER_KEY`.
   - **Open API**: Clean `POST /api/v1/orders/create` + signed `notifyUrl` callbacks with persistent exponential-backoff retries (`10s → 30s → 2m → 10m → 30m`).
-- **Modular Plugins (Off by Default, Toggle or Prune Anytime)**:
+- **Modular Plugins (Collapsed & Off by Default, Toggle or Lock Anytime)**:
   - `unionpay`, `bark`, `telegram`, `epay` (MD5 EPay Compat), `stripe`, `androidListener`, `centFloat`.
 
 ---
 
 ## 2. Interface Showcase
 
-| Personal Cashier (Exact Amount + 6-Digit Remark Code) | Orders & Pending Approval Queue |
+| Personal Cashier (3-Step Progress + Exact Amount & 6-Digit Code) | Orders, Interactive KPI Cards & Paginated Ledger |
 | :---: | :---: |
 | <img src="./docs/screenshots/01-cashier.png" alt="Personal Cashier" width="100%" /> | <img src="./docs/screenshots/02-orders-approval.png" alt="Orders and Approval Ledger" width="100%" /> |
 
-| Personal QR Code Setup (Upload or Static Folder) | Multi-Channel Approval (Email / Feishu / DingTalk / WeCom) |
+| Personal QR Code Setup (Drag-and-Drop, Zoom Preview & Readiness Pill) | 4-Channel Approval Accordion & Top-Right Admin Menu |
 | :---: | :---: |
 | <img src="./docs/screenshots/04-qrcode-setup.png" alt="Personal QR Code Setup" width="100%" /> | <img src="./docs/screenshots/05-approval-channels.png" alt="Multi-Channel Approval Setup" width="100%" /> |
 
@@ -55,7 +56,7 @@ Tap the signed link in Email, Feishu, DingTalk, or WeCom to verify the amount an
   <img src="./docs/screenshots/03-mobile-approve.png" alt="Mobile Signed Approval Confirmation Page" width="340" />
 </div>
 
-### REST Open API & Modular Plugins Center
+### REST Open API & Modular Plugins Center (3-State Toggle & On-Demand Config)
 
 <img src="./docs/screenshots/06-plugins-center.png" alt="REST API and Modular Plugins Center" width="100%" />
 
@@ -89,18 +90,18 @@ npm run dev
 npm run build && NODE_ENV=production npm start
 ```
 
-> **Admin Password**: Set `DOLOPAY_ADMIN_PASSWORD` in `.env`, or leave it blank to set a `>= 10`-character password via the built-in first-run setup wizard (hashed with salted `scrypt`). You can rotate your admin password anytime from the Admin UI, which automatically invalidates all prior sessions.
+> **Admin Password & Account Menu**: Set `DOLOPAY_ADMIN_PASSWORD` in `.env`, or leave it blank to set a `>= 10`-character password via the built-in first-run setup wizard (hashed with salted `scrypt`). Once signed in, use the top-right **Admin avatar dropdown** from any page to rotate your password (automatically invalidating all prior sessions) or sign out.
 
 ### Step 2: Configure Your Personal QR Codes (Pick Either Method)
 
 Export your personal receive QR code images from Alipay and WeChat on your phone, then:
 
-1. **Method A — Upload in Admin UI**: Open **QR Code Setup (`收款码配置`)** and upload your PNG / JPG / WebP QR images directly (persisted in `.data/qrcodes/`).
+1. **Method A — Upload in Admin UI**: Open **QR Code Setup (`收款码配置`)** and drag-and-drop or upload your PNG / JPG / WebP QR images directly (persisted in `.data/qrcodes/`, with click-to-zoom scan verification).
 2. **Method B — Drop into Static Folder**: Place `alipay.png` and `wechat.png` (`.jpg`/`.webp` also supported) inside `public/qrcodes/` and refresh.
 
 ### Step 3: Enable Email / Feishu / DingTalk / WeCom Approval
 
-Set `PUBLIC_BASE_URL` (e.g. `https://pay.yourdomain.com`) in `.env` or Admin UI, then configure one or more channels and click **Save & Send Test**:
+Set `PUBLIC_BASE_URL` (e.g. `https://pay.yourdomain.com`) in `.env` or Admin UI, then expand one or more channel accordions and click **Save & Send Test**:
 
 - **Email (SMTP)**: Works with QQ Mail (`smtp.qq.com:465`), 163 Mail (`smtp.163.com:465`), Gmail (`smtp.gmail.com:465`), and Resend (`smtp.resend.com:465`, user `resend`), with pooled connections and DNS SSRF checks.
 - **Feishu Bot**: Add a Custom Bot to your Feishu group, copy the Webhook URL (and optional signing secret), and paste into Admin UI or `FEISHU_WEBHOOK_URL` / `FEISHU_WEBHOOK_SECRET`.
@@ -117,7 +118,7 @@ Create a signed order via `POST /api/v1/orders/create` (HMAC-SHA256 over ASCII-s
 
 ## 5. Modular Plugins & Pruning Guide
 
-Toggle plugins in Admin UI (**Approval & Plugins**) or via `.env`:
+Toggle plugins in Admin UI (**Approval & Plugins → Modular Plugins Center**) with clear 3-state controls (Enable / Enabled / Locked by env) or configure via `.env`:
 
 ```env
 # Pre-enable plugins on startup
@@ -136,7 +137,7 @@ Available plugin IDs: `unionpay`, `bark`, `telegram`, `epay`, `stripe`, `android
 1. **Always Serve Behind HTTPS (Caddy / Nginx)**: Put DoloPay (`127.0.0.1:3000`) behind Caddy or Nginx + HTTPS. Production mode automatically adds CSP, HSTS, `X-Content-Type-Options`, and `X-Frame-Options` headers.
 2. **Pin `PUBLIC_BASE_URL`, `DOLOPAY_ADMIN_PASSWORD`, and `DOLOPAY_MASTER_KEY`**:
    - `PUBLIC_BASE_URL` prevents Host Header Poisoning on outbound approval links.
-   - `DOLOPAY_ADMIN_PASSWORD` (`>= 12` chars) prevents unauthenticated first-boot claim windows.
+   - `DOLOPAY_ADMIN_PASSWORD` (`>= 12` chars) prevents unauthenticated first-boot claim windows; admin login and password-change endpoints enforce progressive brute-force rate limiting and lockout protection.
    - `DOLOPAY_MASTER_KEY` (`32+` random chars) encrypts all stored SMTP/Bot/AppSecret credentials at rest using AES-256-GCM.
 3. **Configure `DOLOPAY_TRUST_PROXY` Precisely**: Set to the exact reverse-proxy hop count (e.g. `1`) behind Nginx/Caddy, or `false` when exposed directly.
 4. **Back Up `.data/` (or Docker Volume `/data`)**: Never commit `.env` or `.data/` to version control.
