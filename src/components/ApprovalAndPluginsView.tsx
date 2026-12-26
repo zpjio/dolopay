@@ -202,11 +202,18 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   const handleTogglePlugin = async (pluginId: OptionalPluginId) => {
     const lockedDisabled = adminState.lockedDisabledPlugins || [];
     const lockedEnabled = adminState.lockedEnabledPlugins || [];
-    if (lockedDisabled.includes(pluginId) || togglingPluginId) return;
+    if (togglingPluginId) return;
     const prevValue = Boolean(settings.plugins[pluginId]);
     const nextValue = !prevValue;
     const pluginMeta = adminState.pluginRegistry.find((p) => p.id === pluginId);
     const pluginName = pluginMeta?.name || pluginId;
+
+    if (lockedDisabled.includes(pluginId)) {
+      const lockedMsg = `「${pluginName}」已被环境变量 DOLOPAY_DISABLED_PLUGINS 屏蔽，如需启用请移除该环境变量并重启服务`;
+      setPluginFeedback({ ok: false, text: lockedMsg, pluginId });
+      showToast(false, lockedMsg);
+      return;
+    }
 
     if (!nextValue && lockedEnabled.includes(pluginId)) {
       const lockedMsg = `「${pluginName}」已通过环境变量 DOLOPAY_ENABLED_PLUGINS 强制启用，无法在页面关闭`;
@@ -1320,7 +1327,7 @@ Content-Type: application/json
                   <div
                     key={plugin.id}
                     className={`bg-white border rounded-xl p-4 flex items-start justify-between gap-4 transition-colors ${
-                      isEnabled ? 'border-blue-300' : 'border-slate-200'
+                      isEnabled ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
                     }`}
                   >
                     <div className="space-y-1">
@@ -1341,16 +1348,29 @@ Content-Type: application/json
                     </div>
                     <button
                       type="button"
-                      disabled={isLockedDisabled || togglingPluginId !== null}
+                      disabled={togglingPluginId !== null}
                       onClick={() => void handleTogglePlugin(plugin.id)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                        isEnabled
-                          ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      title={
+                        isLockedDisabled
+                          ? '已通过环境变量 DOLOPAY_DISABLED_PLUGINS 屏蔽'
+                          : isEnabled
+                          ? '点击关闭此扩展插件'
+                          : '点击启用此扩展插件'
+                      }
+                      className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50 ${
+                        isLockedDisabled
+                          ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                          : isEnabled
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100 cursor-pointer'
+                          : 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 shadow-xs cursor-pointer'
                       }`}
                     >
-                      {isToggling && <Loader2 className="w-3 h-3 animate-spin" />}
-                      {isToggling ? '处理中...' : isEnabled ? '已启用' : '启用插件'}
+                      {isToggling ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : isEnabled && !isLockedDisabled ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : null}
+                      {isToggling ? '处理中...' : isLockedDisabled ? '已屏蔽' : isEnabled ? '已启用' : '启用插件'}
                     </button>
                   </div>
                 );

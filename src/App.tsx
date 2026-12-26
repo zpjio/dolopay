@@ -139,9 +139,12 @@ export default function App() {
   }, [adminToken, activeTab, fetchAdminState]);
 
   const adminFetch = async (url: string, init: RequestInit = {}) => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
       const resp = await fetch(url, {
         cache: 'no-store',
+        signal: controller.signal,
         ...init,
         headers: {
           'Content-Type': 'application/json',
@@ -155,8 +158,17 @@ export default function App() {
         setAdminState(null);
       }
       return { ok: resp.ok && body.code === 0, body };
-    } catch {
-      return { ok: false, body: { code: 5000, msg: '无法连接服务端，请检查网络或服务状态' } };
+    } catch (err) {
+      const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+      return {
+        ok: false,
+        body: {
+          code: 5000,
+          msg: isTimeout ? '请求超时，请检查服务端状态后重试' : '无法连接服务端，请检查网络或服务状态',
+        },
+      };
+    } finally {
+      window.clearTimeout(timer);
     }
   };
 
