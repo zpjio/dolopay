@@ -47,6 +47,14 @@ export interface AdminOrderRecord extends DoloPayOrder {
   approvalUrl: string;
 }
 
+export interface PaginatedAdminOrdersPayload {
+  items: AdminOrderRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
 export interface AdminStatePayload {
   detectedBaseUrl: string;
   storageBackend?: 'sqlite' | 'json';

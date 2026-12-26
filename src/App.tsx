@@ -11,7 +11,7 @@ import type {
   IntegrationProtocol,
   PaymentChannel,
 } from './shared/types';
-import type { AdminStatePayload, PublicCashierConfig } from './types/api';
+import type { AdminStatePayload, PaginatedAdminOrdersPayload, PublicCashierConfig } from './types/api';
 import { CashierView } from './components/CashierView';
 
 const MobileApprovePage = lazy(() =>
@@ -392,6 +392,17 @@ export default function App() {
           {activeTab === 'orders' && adminToken && adminState && (
             <OrdersAndLedgerView
               adminState={adminState}
+              onFetchOrdersPage={async (params) => {
+                const qs = new URLSearchParams({
+                  page: String(params.page),
+                  pageSize: String(params.pageSize),
+                  status: params.status,
+                  channel: params.channel,
+                  q: params.q,
+                });
+                const { ok, body } = await adminFetch(`/api/v1/admin/orders?${qs.toString()}`);
+                return ok && body.data ? (body.data as PaginatedAdminOrdersPayload) : null;
+              }}
               onApproveOrder={async (orderId) => {
                 await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/approve`, {
                   method: 'POST',
