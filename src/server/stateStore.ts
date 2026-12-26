@@ -15,8 +15,8 @@ import type {
   SecurityAuditEvent,
 } from '../shared/types';
 import {
-  decryptSecretValue,
   encryptSecretValue,
+  strictDecryptSecretValue,
   type StoredPasswordHash,
 } from './security';
 
@@ -44,11 +44,11 @@ interface SqliteDbLike {
 
 /**
  * 持久化存储引擎：
- * - Node >= 22.5：自动启用内置 `node:sqlite` (WAL 模式)，单文件 `.data/dolopay.db`，ACID 事务且永不截断历史订单，
- *   首次启动时自动从旧版 `.data/dolopay-state.json` 无损迁移。
- * - Node 20 / `DOLOPAY_STORAGE=json`：自动降级为「异步串行原子写盘 + 独立密钥文件 + 永不截断历史订单」JSON 引擎，
- *   消除同步阻塞与固定 `.tmp` 并发竞态。
- * - 当设置 `DOLOPAY_MASTER_KEY` 时，自动使用 AES-256-GCM 加密落盘的敏感密钥字段。
+ * - Node >= 22.5：自动启用内置 `node:sqlite` (WAL 模式)，单文件 `.data/dolopay.db`，
+ *   支持增量单行写入（避免大订单量下全表重写阻塞事件循环），首次启动自动从旧版 JSON 无损迁移。
+ * - Node 20 / `DOLOPAY_STORAGE=json`：自动降级为「异步串行原子写盘 + 独立密钥文件 + 永不截断历史订单」JSON 引擎。
+ * - 当设置 `DOLOPAY_MASTER_KEY` 时，自动使用 AES-256-GCM 加密落盘的敏感密钥字段；
+ *   若重启时缺失或配错主密钥，启动阶段直接 Fail-Fast 拒绝运行以防数据静默损坏。
  */
 export class GatewayStateStore {
   public readonly dataDir: string;
@@ -62,12 +62,43 @@ export class GatewayStateStore {
   private writeQueue: Promise<void> = Promise.resolve();
   private pendingState: PersistedGatewayState | null = null;
 
+  // Incremental SQLite dirty-tracking sets
+  private dirtyOrderIds = new Set<string>();
+  private deletedOrderIds = new Set<string>();
+  private coreMetaDirty = true;
+  private auditDirty = true;
+  private forceFullSync = true;
+
   constructor(dataDir: string, masterKey?: string) {
     this.dataDir = path.resolve(dataDir);
     this.stateFile = path.resolve(this.dataDir, 'dolopay-state.json');
     this.secretsFile = path.resolve(this.dataDir, 'dolopay-secrets.json');
     this.sqliteFile = path.resolve(this.dataDir, 'dolopay.db');
     this.masterKey = String(masterKey || '').trim();
+  }
+
+  public markOrderDirty(orderId: string) {
+    this.dirtyOrderIds.add(orderId);
+    this.deletedOrderIds.delete(orderId);
+  }
+
+  public markOrderDeleted(orderId: string) {
+    this.deletedOrderIds.add(orderId);
+    this.dirtyOrderIds.delete(orderId);
+  }
+
+  public markCoreDirty() {
+    this.coreMetaDirty = true;
+  }
+
+  public markAuditDirty() {
+    this.auditDirty = true;
+  }
+
+  public markFullSync() {
+    this.forceFullSync = true;
+    this.coreMetaDirty = true;
+    this.auditDirty = true;
   }
 
   async init(): Promise<void> {
@@ -86,6 +117,7 @@ export class GatewayStateStore {
           db.exec(`
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS kv_meta (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL
@@ -109,6 +141,11 @@ export class GatewayStateStore {
             );
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp DESC);
           `);
+          try {
+            fs.chmodSync(this.sqliteFile, 0o600);
+          } catch {
+            // ignore on filesystems that do not support chmod
+          }
           this.sqliteDb = db;
           this.backend = 'sqlite';
           return;
@@ -118,6 +155,19 @@ export class GatewayStateStore {
       }
     }
     this.backend = 'json';
+  }
+
+  public ping(): boolean {
+    try {
+      if (this.backend === 'sqlite' && this.sqliteDb) {
+        const row = this.sqliteDb.prepare('SELECT 1 AS ok').get();
+        return Boolean(row && row.ok === 1);
+      }
+      fs.accessSync(this.dataDir, fs.constants.R_OK | fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private protectStateForDisk(state: PersistedGatewayState): PersistedGatewayState {
@@ -141,38 +191,66 @@ export class GatewayStateStore {
   }
 
   private unprotectStateFromDisk(parsed: Partial<PersistedGatewayState>): Partial<PersistedGatewayState> {
-    if (!this.masterKey) return parsed;
     const cloned = structuredClone(parsed);
     if (cloned.sessionSecret) {
-      cloned.sessionSecret = decryptSecretValue(cloned.sessionSecret, this.masterKey) || cloned.sessionSecret;
+      cloned.sessionSecret = strictDecryptSecretValue(
+        cloned.sessionSecret,
+        this.masterKey,
+        'sessionSecret'
+      );
     }
     if (cloned.approvalSecret) {
-      cloned.approvalSecret = decryptSecretValue(cloned.approvalSecret, this.masterKey) || cloned.approvalSecret;
+      cloned.approvalSecret = strictDecryptSecretValue(
+        cloned.approvalSecret,
+        this.masterKey,
+        'approvalSecret'
+      );
     }
     if (cloned.settings) {
       if (cloned.settings.email?.pass) {
-        cloned.settings.email.pass = decryptSecretValue(cloned.settings.email.pass, this.masterKey);
+        cloned.settings.email.pass = strictDecryptSecretValue(
+          cloned.settings.email.pass,
+          this.masterKey,
+          'settings.email.pass'
+        );
       }
       if (cloned.settings.feishu?.secret) {
-        cloned.settings.feishu.secret = decryptSecretValue(cloned.settings.feishu.secret, this.masterKey);
+        cloned.settings.feishu.secret = strictDecryptSecretValue(
+          cloned.settings.feishu.secret,
+          this.masterKey,
+          'settings.feishu.secret'
+        );
       }
       if (cloned.settings.dingtalk?.secret) {
-        cloned.settings.dingtalk.secret = decryptSecretValue(cloned.settings.dingtalk.secret, this.masterKey);
+        cloned.settings.dingtalk.secret = strictDecryptSecretValue(
+          cloned.settings.dingtalk.secret,
+          this.masterKey,
+          'settings.dingtalk.secret'
+        );
       }
       if (cloned.settings.telegram?.botToken) {
-        cloned.settings.telegram.botToken = decryptSecretValue(cloned.settings.telegram.botToken, this.masterKey);
+        cloned.settings.telegram.botToken = strictDecryptSecretValue(
+          cloned.settings.telegram.botToken,
+          this.masterKey,
+          'settings.telegram.botToken'
+        );
       }
       if (cloned.settings.androidWebhookSecret) {
-        cloned.settings.androidWebhookSecret = decryptSecretValue(
+        cloned.settings.androidWebhookSecret = strictDecryptSecretValue(
           cloned.settings.androidWebhookSecret,
-          this.masterKey
+          this.masterKey,
+          'settings.androidWebhookSecret'
         );
       }
     }
     if (Array.isArray(cloned.connectedApps)) {
       cloned.connectedApps = cloned.connectedApps.map((app) => ({
         ...app,
-        appSecret: decryptSecretValue(app.appSecret, this.masterKey) || app.appSecret,
+        appSecret: strictDecryptSecretValue(
+          app.appSecret,
+          this.masterKey,
+          `connectedApps[${app.appId}].appSecret`
+        ),
       }));
     }
     return cloned;
@@ -182,50 +260,53 @@ export class GatewayStateStore {
     if (this.backend === 'sqlite' && this.sqliteDb) {
       const metaRow = this.sqliteDb.prepare('SELECT value FROM kv_meta WHERE key = ?').get('core');
       if (metaRow && typeof metaRow.value === 'string') {
-        try {
-          const core = JSON.parse(metaRow.value) as Partial<PersistedGatewayState>;
-          const orderRows = this.sqliteDb
-            .prepare('SELECT payload FROM orders ORDER BY created_at DESC')
-            .all();
-          const orders = orderRows
-            .map((r) => {
-              try {
-                return JSON.parse(String(r.payload)) as DoloPayOrder;
-              } catch {
-                return null;
-              }
-            })
-            .filter((o): o is DoloPayOrder => o !== null);
+        const core = JSON.parse(metaRow.value) as Partial<PersistedGatewayState>;
+        const orderRows = this.sqliteDb
+          .prepare('SELECT payload FROM orders ORDER BY created_at DESC')
+          .all();
+        const orders = orderRows
+          .map((r) => {
+            try {
+              return JSON.parse(String(r.payload)) as DoloPayOrder;
+            } catch {
+              return null;
+            }
+          })
+          .filter((o): o is DoloPayOrder => o !== null);
 
-          const auditRows = this.sqliteDb
-            .prepare('SELECT payload FROM audit_logs ORDER BY timestamp DESC LIMIT 200')
-            .all();
-          const securityAuditLogs = auditRows
-            .map((r) => {
-              try {
-                return JSON.parse(String(r.payload)) as SecurityAuditEvent;
-              } catch {
-                return null;
-              }
-            })
-            .filter((a): a is SecurityAuditEvent => a !== null);
+        const auditRows = this.sqliteDb
+          .prepare('SELECT payload FROM audit_logs ORDER BY timestamp DESC LIMIT 200')
+          .all();
+        const securityAuditLogs = auditRows
+          .map((r) => {
+            try {
+              return JSON.parse(String(r.payload)) as SecurityAuditEvent;
+            } catch {
+              return null;
+            }
+          })
+          .filter((a): a is SecurityAuditEvent => a !== null);
 
-          return this.unprotectStateFromDisk({
-            ...core,
-            orders,
-            securityAuditLogs,
-          });
-        } catch (err) {
-          console.warn('[DoloPay] Failed to read SQLite state:', err);
-        }
+        // Loaded from SQLite cleanly; future writes can be incremental
+        this.forceFullSync = false;
+        this.coreMetaDirty = false;
+        this.auditDirty = false;
+
+        return this.unprotectStateFromDisk({
+          ...core,
+          orders,
+          securityAuditLogs,
+        });
       }
 
       // One-time transparent migration from legacy dolopay-state.json into SQLite
       const legacy = this.loadFromJsonFiles();
       if (legacy) {
         console.log('[DoloPay] Migrating legacy dolopay-state.json into SQLite WAL database...');
+        this.markFullSync();
         return legacy;
       }
+      this.markFullSync();
       return null;
     }
 
@@ -234,48 +315,39 @@ export class GatewayStateStore {
 
   private loadFromJsonFiles(): Partial<PersistedGatewayState> | null {
     if (!fs.existsSync(this.stateFile)) return null;
-    try {
-      const raw = fs.readFileSync(this.stateFile, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedGatewayState>;
+    const raw = fs.readFileSync(this.stateFile, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedGatewayState>;
 
-      // Merge separated secrets file if present
-      if (fs.existsSync(this.secretsFile)) {
-        try {
-          const secRaw = fs.readFileSync(this.secretsFile, 'utf8');
-          const sec = JSON.parse(secRaw) as Record<string, unknown>;
-          if (typeof sec.sessionSecret === 'string') parsed.sessionSecret = sec.sessionSecret;
-          if (typeof sec.approvalSecret === 'string') parsed.approvalSecret = sec.approvalSecret;
-          if (sec.adminPasswordHash && typeof sec.adminPasswordHash === 'object') {
-            parsed.adminPasswordHash = sec.adminPasswordHash as StoredPasswordHash;
-          }
-          if (parsed.settings && sec.channelSecrets && typeof sec.channelSecrets === 'object') {
-            const cs = sec.channelSecrets as Record<string, string>;
-            if (parsed.settings.email && cs.emailPass !== undefined) parsed.settings.email.pass = cs.emailPass;
-            if (parsed.settings.feishu && cs.feishuSecret !== undefined) parsed.settings.feishu.secret = cs.feishuSecret;
-            if (parsed.settings.dingtalk && cs.dingtalkSecret !== undefined) parsed.settings.dingtalk.secret = cs.dingtalkSecret;
-            if (parsed.settings.telegram && cs.telegramBotToken !== undefined) parsed.settings.telegram.botToken = cs.telegramBotToken;
-            if (cs.androidWebhookSecret !== undefined) parsed.settings.androidWebhookSecret = cs.androidWebhookSecret;
-          }
-          if (Array.isArray(parsed.connectedApps) && sec.appSecrets && typeof sec.appSecrets === 'object') {
-            const as = sec.appSecrets as Record<string, string>;
-            parsed.connectedApps = parsed.connectedApps.map((app) =>
-              as[app.id] !== undefined ? { ...app, appSecret: as[app.id] } : app
-            );
-          }
-        } catch (secErr) {
-          console.warn('[DoloPay] Failed to read separated secrets file:', secErr);
-        }
+    // Merge separated secrets file if present
+    if (fs.existsSync(this.secretsFile)) {
+      const secRaw = fs.readFileSync(this.secretsFile, 'utf8');
+      const sec = JSON.parse(secRaw) as Record<string, unknown>;
+      if (typeof sec.sessionSecret === 'string') parsed.sessionSecret = sec.sessionSecret;
+      if (typeof sec.approvalSecret === 'string') parsed.approvalSecret = sec.approvalSecret;
+      if (sec.adminPasswordHash && typeof sec.adminPasswordHash === 'object') {
+        parsed.adminPasswordHash = sec.adminPasswordHash as StoredPasswordHash;
       }
-
-      return this.unprotectStateFromDisk(parsed);
-    } catch (err) {
-      console.warn('[DoloPay] Failed to load JSON state:', err);
-      return null;
+      if (parsed.settings && sec.channelSecrets && typeof sec.channelSecrets === 'object') {
+        const cs = sec.channelSecrets as Record<string, string>;
+        if (parsed.settings.email && cs.emailPass !== undefined) parsed.settings.email.pass = cs.emailPass;
+        if (parsed.settings.feishu && cs.feishuSecret !== undefined) parsed.settings.feishu.secret = cs.feishuSecret;
+        if (parsed.settings.dingtalk && cs.dingtalkSecret !== undefined) parsed.settings.dingtalk.secret = cs.dingtalkSecret;
+        if (parsed.settings.telegram && cs.telegramBotToken !== undefined) parsed.settings.telegram.botToken = cs.telegramBotToken;
+        if (cs.androidWebhookSecret !== undefined) parsed.settings.androidWebhookSecret = cs.androidWebhookSecret;
+      }
+      if (Array.isArray(parsed.connectedApps) && sec.appSecrets && typeof sec.appSecrets === 'object') {
+        const as = sec.appSecrets as Record<string, string>;
+        parsed.connectedApps = parsed.connectedApps.map((app) =>
+          as[app.id] !== undefined ? { ...app, appSecret: as[app.id] } : app
+        );
+      }
     }
+
+    return this.unprotectStateFromDisk(parsed);
   }
 
   /**
-   * 异步串行安全写盘（自动合并突发写请求，永不截断历史订单，避免并发 .tmp 竞态）
+   * 异步串行安全写盘（自动合并突发写请求，SQLite 模式下按脏集增量落盘，避免大订单量全表阻塞）
    */
   scheduleSave(state: PersistedGatewayState): Promise<void> {
     this.pendingState = structuredClone(state);
@@ -292,6 +364,18 @@ export class GatewayStateStore {
     await this.writeQueue;
   }
 
+  async close(): Promise<void> {
+    await this.flush();
+    if (this.sqliteDb) {
+      try {
+        this.sqliteDb.close?.();
+      } catch {
+        // ignore close error
+      }
+      this.sqliteDb = null;
+    }
+  }
+
   private async persistNow(state: PersistedGatewayState): Promise<void> {
     try {
       if (!fs.existsSync(this.dataDir)) {
@@ -302,51 +386,105 @@ export class GatewayStateStore {
       if (this.backend === 'sqlite' && this.sqliteDb) {
         const db = this.sqliteDb;
         const { orders, securityAuditLogs, ...coreMeta } = protectedState;
+
+        const doFullSync = this.forceFullSync;
+        const doCore = doFullSync || this.coreMetaDirty;
+        const doAudit = doFullSync || this.auditDirty;
+        const dirtyOrdersSnapshot = new Set(this.dirtyOrderIds);
+        const deletedOrdersSnapshot = new Set(this.deletedOrderIds);
+
+        this.forceFullSync = false;
+        this.coreMetaDirty = false;
+        this.auditDirty = false;
+        this.dirtyOrderIds.clear();
+        this.deletedOrderIds.clear();
+
+        if (!doFullSync && !doCore && !doAudit && dirtyOrdersSnapshot.size === 0 && deletedOrdersSnapshot.size === 0) {
+          return;
+        }
+
         db.exec('BEGIN IMMEDIATE');
         try {
-          db.prepare('INSERT OR REPLACE INTO kv_meta(key, value) VALUES(?, ?)').run(
-            'core',
-            JSON.stringify(coreMeta)
-          );
+          if (doCore) {
+            db.prepare('INSERT OR REPLACE INTO kv_meta(key, value) VALUES(?, ?)').run(
+              'core',
+              JSON.stringify(coreMeta)
+            );
+          }
 
           const upsertOrder = db.prepare(
             `INSERT OR REPLACE INTO orders(id, app_id, out_trade_no, status, created_at, next_webhook_retry_at, payload)
              VALUES(?, ?, ?, ?, ?, ?, ?)`
           );
-          const currentIds = new Set<string>();
-          for (const o of orders) {
-            currentIds.add(o.id);
-            upsertOrder.run(
-              o.id,
-              o.appId || '',
-              o.outTradeNo || '',
-              o.status,
-              o.createdAt,
-              o.nextWebhookRetryAt ?? null,
-              JSON.stringify(o)
-            );
-          }
-          // Remove deleted demo orders if any were cleared
-          const existingRows = db.prepare('SELECT id FROM orders').all();
-          const delOrder = db.prepare('DELETE FROM orders WHERE id = ?');
-          for (const row of existingRows) {
-            const id = String(row.id);
-            if (!currentIds.has(id)) {
-              delOrder.run(id);
+
+          if (doFullSync) {
+            const currentIds = new Set<string>();
+            for (const o of orders) {
+              currentIds.add(o.id);
+              upsertOrder.run(
+                o.id,
+                o.appId || '',
+                o.outTradeNo || '',
+                o.status,
+                o.createdAt,
+                o.nextWebhookRetryAt ?? null,
+                JSON.stringify(o)
+              );
+            }
+            const existingRows = db.prepare('SELECT id FROM orders').all();
+            const delOrder = db.prepare('DELETE FROM orders WHERE id = ?');
+            for (const row of existingRows) {
+              const id = String(row.id);
+              if (!currentIds.has(id)) {
+                delOrder.run(id);
+              }
+            }
+          } else {
+            if (dirtyOrdersSnapshot.size > 0) {
+              const orderMap = new Map(orders.map((o) => [o.id, o]));
+              for (const id of dirtyOrdersSnapshot) {
+                const o = orderMap.get(id);
+                if (!o) continue;
+                upsertOrder.run(
+                  o.id,
+                  o.appId || '',
+                  o.outTradeNo || '',
+                  o.status,
+                  o.createdAt,
+                  o.nextWebhookRetryAt ?? null,
+                  JSON.stringify(o)
+                );
+              }
+            }
+            if (deletedOrdersSnapshot.size > 0) {
+              const delOrder = db.prepare('DELETE FROM orders WHERE id = ?');
+              for (const id of deletedOrdersSnapshot) {
+                delOrder.run(id);
+              }
             }
           }
 
-          db.prepare('DELETE FROM audit_logs').run();
-          const insAudit = db.prepare(
-            'INSERT OR REPLACE INTO audit_logs(id, timestamp, payload) VALUES(?, ?, ?)'
-          );
-          for (const log of securityAuditLogs.slice(0, 200)) {
-            insAudit.run(log.id, log.timestamp, JSON.stringify(log));
+          if (doAudit) {
+            const insAudit = db.prepare(
+              'INSERT OR REPLACE INTO audit_logs(id, timestamp, payload) VALUES(?, ?, ?)'
+            );
+            for (const log of securityAuditLogs.slice(0, 200)) {
+              insAudit.run(log.id, log.timestamp, JSON.stringify(log));
+            }
+            db.prepare(
+              'DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY timestamp DESC LIMIT 200)'
+            ).run();
           }
 
           db.exec('COMMIT');
         } catch (txErr) {
           db.exec('ROLLBACK');
+          // Restore dirty markers so next save retries cleanly
+          if (doFullSync) this.forceFullSync = true;
+          if (doCore) this.coreMetaDirty = true;
+          if (doAudit) this.auditDirty = true;
+          for (const id of dirtyOrdersSnapshot) this.dirtyOrderIds.add(id);
+          for (const id of deletedOrdersSnapshot) this.deletedOrderIds.add(id);
           throw txErr;
         }
         return;

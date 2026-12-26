@@ -58,7 +58,7 @@ export function parseTrustProxySetting(raw: string | undefined): boolean | numbe
 /**
  * 可选 AES-256-GCM 落盘密钥加密（配置 DOLOPAY_MASTER_KEY 时启用）
  */
-const ENC_PREFIX = 'enc:v1:';
+export const ENC_PREFIX = 'enc:v1:';
 
 function deriveAesKey(masterKey: string): Buffer {
   return crypto.createHash('sha256').update(`dolopay-master-v1:${masterKey}`, 'utf8').digest();
@@ -90,6 +90,40 @@ export function decryptSecretValue(stored: string, masterKey?: string): string {
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
   } catch {
     return '';
+  }
+}
+
+/**
+ * 严格模式解密：当持久化数据存在 enc:v1: 密文但缺失 DOLOPAY_MASTER_KEY 或密钥不匹配时直接抛出致命异常，
+ * 避免静默回退为空串/密文导致验签失效或二次覆盖损坏数据。
+ */
+export function strictDecryptSecretValue(
+  stored: string,
+  masterKey?: string,
+  fieldName = 'secret'
+): string {
+  if (!stored || !stored.startsWith(ENC_PREFIX)) return stored;
+  const keyStr = String(masterKey || '').trim();
+  if (!keyStr) {
+    throw new Error(
+      `Persisted field "${fieldName}" is encrypted (enc:v1:), but DOLOPAY_MASTER_KEY is not set.`
+    );
+  }
+  const parts = stored.slice(ENC_PREFIX.length).split(':');
+  if (parts.length !== 3) {
+    throw new Error(`Persisted field "${fieldName}" has malformed encrypted payload.`);
+  }
+  try {
+    const iv = Buffer.from(parts[0], 'base64');
+    const tag = Buffer.from(parts[1], 'base64');
+    const ciphertext = Buffer.from(parts[2], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveAesKey(keyStr), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    throw new Error(
+      `Failed to decrypt persisted field "${fieldName}". Verify DOLOPAY_MASTER_KEY matches the key used to encrypt the data.`
+    );
   }
 }
 

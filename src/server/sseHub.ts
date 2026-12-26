@@ -7,6 +7,20 @@ import type { Response } from 'express';
 
 const subscribers = new Map<string, Set<Response>>();
 const MAX_SUBSCRIBERS_PER_ORDER = 10;
+export const MAX_GLOBAL_SSE_CONNECTIONS = 500;
+const TERMINAL_STATUSES = new Set(['PAID', 'REJECTED', 'EXPIRED']);
+
+export function getActiveSseConnectionCount(): number {
+  let total = 0;
+  for (const set of subscribers.values()) {
+    total += set.size;
+  }
+  return total;
+}
+
+export function canAcceptSseConnection(): boolean {
+  return getActiveSseConnectionCount() < MAX_GLOBAL_SSE_CONNECTIONS;
+}
 
 export function subscribeOrderEvents(orderId: string, res: Response): () => void {
   let set = subscribers.get(orderId);
@@ -57,9 +71,16 @@ export function broadcastOrderStatus(orderId: string, payload: Record<string, un
   const set = subscribers.get(orderId);
   if (!set || set.size === 0) return;
   const serialized = `event: status\ndata: ${JSON.stringify(payload)}\n\n`;
+  const isTerminal =
+    typeof payload.status === 'string' && TERMINAL_STATUSES.has(payload.status);
+
   for (const res of Array.from(set)) {
     try {
       res.write(serialized);
+      if (isTerminal) {
+        res.end();
+        set.delete(res);
+      }
     } catch {
       set.delete(res);
     }

@@ -39,6 +39,7 @@ import {
   parseTrustProxySetting,
   sanitizeOriginFromHeaders,
   validateSafeHttpUrl,
+  verifyAdminPasswordHash,
   type StoredPasswordHash,
 } from './security';
 import { broadcastOrderStatus } from './sseHub';
@@ -79,8 +80,11 @@ export class GatewayContext {
   public readonly ipMarkPaidRateLimitBuckets = new Map<string, number[]>();
   public readonly ipApprovalRateLimitBuckets = new Map<string, number[]>();
   public readonly ipStatusRateLimitBuckets = new Map<string, number[]>();
+  public readonly ipEpayRateLimitBuckets = new Map<string, number[]>();
   public readonly appOrderRateLimitBuckets = new Map<string, number[]>();
 
+  // In-flight concurrency guards
+  public readonly notifyingOrderIds = new Set<string>();
   private readonly settlingOrderIds = new Set<string>();
   private readonly retryingWebhookOrderIds = new Set<string>();
   private readonly defaultAndroidSecret: string;
@@ -137,7 +141,7 @@ export class GatewayContext {
   ensureDirectories() {
     for (const dir of [this.dataDir, this.uploadedQrDir, this.staticQrDir]) {
       if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
     }
   }
@@ -183,6 +187,7 @@ export class GatewayContext {
     if (order.appId && order.outTradeNo) {
       this.ordersByAppAndOutTradeNo.set(`${order.appId}::${order.outTradeNo}`, order);
     }
+    this.store.markOrderDirty(order.id);
   }
 
   public replaceOrder(updated: DoloPayOrder) {
@@ -191,11 +196,38 @@ export class GatewayContext {
     if (updated.appId && updated.outTradeNo) {
       this.ordersByAppAndOutTradeNo.set(`${updated.appId}::${updated.outTradeNo}`, updated);
     }
+    this.store.markOrderDirty(updated.id);
   }
 
   public setOrders(nextOrders: DoloPayOrder[]) {
+    const prevIds = new Set(this.orders.map((o) => o.id));
+    const nextIds = new Set(nextOrders.map((o) => o.id));
+    for (const id of prevIds) {
+      if (!nextIds.has(id)) {
+        this.store.markOrderDeleted(id);
+      }
+    }
+    for (const o of nextOrders) {
+      const prev = this.ordersById.get(o.id);
+      if (prev !== o) {
+        this.store.markOrderDirty(o.id);
+      }
+    }
     this.orders = nextOrders;
     this.rebuildOrderIndexes();
+  }
+
+  public markCoreDirty() {
+    this.store.markCoreDirty();
+  }
+
+  public getPendingWebhookRetryCount(): number {
+    return this.orders.filter(
+      (o) =>
+        o.status === 'PAID' &&
+        o.webhookStatus === 'FAILED' &&
+        typeof o.nextWebhookRetryAt === 'number'
+    ).length;
   }
 
   private applyEnvOverridesToSettings(
@@ -355,15 +387,25 @@ export class GatewayContext {
       }
     }
 
-    if (process.env.DOLOPAY_ADMIN_PASSWORD?.trim() && !this.adminPasswordHash) {
-      this.adminPasswordHash = hashAdminPassword(process.env.DOLOPAY_ADMIN_PASSWORD.trim());
+    // When DOLOPAY_ADMIN_PASSWORD is set in .env, always enforce it on startup so rotating it in .env works reliably
+    const envAdminPwd = process.env.DOLOPAY_ADMIN_PASSWORD?.trim();
+    if (envAdminPwd) {
+      if (!this.adminPasswordHash || !verifyAdminPasswordHash(envAdminPwd, this.adminPasswordHash)) {
+        this.adminPasswordHash = hashAdminPassword(envAdminPwd);
+        this.store.markCoreDirty();
+      }
     }
+
+    const beforeSettingsJson = JSON.stringify(this.settings);
     this.settings = this.applyEnvOverridesToSettings(this.settings, hasPersistedSettings);
+    if (JSON.stringify(this.settings) !== beforeSettingsJson) {
+      this.store.markCoreDirty();
+    }
 
     const now = Date.now();
     this.orders = this.orders.map((o) => {
       if (!o.approvalToken || !o.approvalToken.startsWith('dpap_')) {
-        return {
+        const upgraded = {
           ...o,
           approvalToken: signOrderApprovalToken(
             o.id,
@@ -373,6 +415,8 @@ export class GatewayContext {
           ),
           notificationLogs: Array.isArray(o.notificationLogs) ? o.notificationLogs : [],
         };
+        this.store.markOrderDirty(o.id);
+        return upgraded;
       }
       return {
         ...o,
@@ -414,6 +458,7 @@ export class GatewayContext {
       },
       ...this.securityAuditLogs,
     ].slice(0, 200);
+    this.store.markAuditDirty();
   }
 
   public extractClientIp(req: Request): string {
@@ -456,6 +501,7 @@ export class GatewayContext {
     const sanitized = sanitizeOriginFromHeaders(protoHeader, hostHeader);
     if (sanitized && sanitized !== this.trustedAdminOrigin) {
       this.trustedAdminOrigin = sanitized;
+      this.store.markCoreDirty();
     }
   }
 
@@ -651,6 +697,7 @@ export class GatewayContext {
               }
             : a
         );
+        this.store.markCoreDirty();
       }
 
       this.appendAuditLog(
@@ -759,6 +806,7 @@ export class GatewayContext {
     pruneRateLimitBuckets(this.ipMarkPaidRateLimitBuckets, nowMs);
     pruneRateLimitBuckets(this.ipApprovalRateLimitBuckets, nowMs);
     pruneRateLimitBuckets(this.ipStatusRateLimitBuckets, nowMs);
+    pruneRateLimitBuckets(this.ipEpayRateLimitBuckets, nowMs);
     pruneRateLimitBuckets(this.appOrderRateLimitBuckets, nowMs);
   }
 }
