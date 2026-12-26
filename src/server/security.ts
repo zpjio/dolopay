@@ -7,6 +7,12 @@ import crypto from 'crypto';
 import net from 'net';
 import dns from 'dns';
 import path from 'path';
+import {
+  isMaskedSecret,
+  MASKED_SECRET_SENTINEL,
+  maskSensitiveSecret,
+} from '../shared/format';
+import type { ConnectedApp, GatewaySettings } from '../shared/types';
 
 export interface StoredPasswordHash {
   salt: string;
@@ -33,6 +39,58 @@ export function verifyAdminPasswordHash(password: string, stored: StoredPassword
 
 export function generateSecureSecret(prefix: string, bytes = 20): string {
   return `${prefix}_${crypto.randomBytes(bytes).toString('hex')}`;
+}
+
+/**
+ * 解析 DOLOPAY_TRUST_PROXY 环境变量，支持 false / true / 数字跳数（如 1、2）
+ */
+export function parseTrustProxySetting(raw: string | undefined): boolean | number {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val || val === 'false' || val === '0') return false;
+  if (val === 'true') return 1;
+  const hops = Number(val);
+  if (Number.isInteger(hops) && hops > 0 && hops <= 10) {
+    return hops;
+  }
+  return false;
+}
+
+/**
+ * 可选 AES-256-GCM 落盘密钥加密（配置 DOLOPAY_MASTER_KEY 时启用）
+ */
+const ENC_PREFIX = 'enc:v1:';
+
+function deriveAesKey(masterKey: string): Buffer {
+  return crypto.createHash('sha256').update(`dolopay-master-v1:${masterKey}`, 'utf8').digest();
+}
+
+export function encryptSecretValue(plain: string, masterKey?: string): string {
+  const keyStr = String(masterKey || '').trim();
+  if (!plain || !keyStr || plain.startsWith(ENC_PREFIX)) return plain;
+  const key = deriveAesKey(keyStr);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENC_PREFIX}${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+export function decryptSecretValue(stored: string, masterKey?: string): string {
+  if (!stored || !stored.startsWith(ENC_PREFIX)) return stored;
+  const keyStr = String(masterKey || '').trim();
+  if (!keyStr) return '';
+  try {
+    const parts = stored.slice(ENC_PREFIX.length).split(':');
+    if (parts.length !== 3) return '';
+    const iv = Buffer.from(parts[0], 'base64');
+    const tag = Buffer.from(parts[1], 'base64');
+    const ciphertext = Buffer.from(parts[2], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveAesKey(keyStr), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -127,7 +185,6 @@ export function validateSafeOutboundUrl(
     return { ok: false, error: '安全限制：禁止向本机、内网域名或 IPv6 字面量地址发起回调请求' };
   }
 
-  // Block private, loopback, link-local, CGNAT, multicast, and reserved IPv4 ranges
   const ipv4Match = bareHost.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match || net.isIP(bareHost) === 4) {
     const parts = bareHost.split('.').map(Number);
@@ -197,7 +254,6 @@ export function parseAndValidateQrImageDataUrl(dataUrl: string): {
     return { ok: false, error: '收款码图片不能超过 2MB，请直接上传支付宝/微信导出的原图' };
   }
 
-  // Magic byte verification
   const isPng =
     buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
   const isJpg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
@@ -225,7 +281,6 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return true;
 
-  // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
   if (ip.startsWith('::ffff:')) {
     const mapped = ip.slice(7);
     if (net.isIP(mapped) === 4) {
@@ -255,7 +310,6 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     const firstHextet = ip.split(':')[0];
     const val = parseInt(firstHextet || '0', 16);
     if (Number.isNaN(val)) return true;
-    // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
     if ((val & 0xfe00) === 0xfc00) return true;
     if ((val & 0xffc0) === 0xfe80) return true;
     if ((val & 0xff00) === 0xff00) return true;
@@ -266,15 +320,16 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
 }
 
 /**
- * 在发起外联 HTTP 请求前执行 DNS 解析校验，防御 DNS Rebinding / 内网域名指向私网地址的 SSRF
+ * 在发起外联 HTTP/SMTP 请求前执行 DNS 解析校验，防御 DNS Rebinding / 内网域名指向私网地址的 SSRF
  */
 export async function assertSafeOutboundDns(
-  url: URL
+  urlOrHost: URL | string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  const bareHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const rawHost = typeof urlOrHost === 'string' ? urlOrHost : urlOrHost.hostname;
+  const bareHost = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
   if (net.isIP(bareHost)) {
     if (isPrivateOrReservedIp(bareHost)) {
-      return { ok: false, error: '安全限制：禁止向私网、环回或保留 IP 地址发起回调请求' };
+      return { ok: false, error: '安全限制：禁止向私网、环回或保留 IP 地址发起外联请求' };
     }
     return { ok: true };
   }
@@ -282,19 +337,19 @@ export async function assertSafeOutboundDns(
   try {
     const records = await dns.promises.lookup(bareHost, { all: true, verbatim: true });
     if (!records || records.length === 0) {
-      return { ok: false, error: '回调域名 DNS 解析无结果' };
+      return { ok: false, error: '目标域名 DNS 解析无结果' };
     }
     for (const rec of records) {
       if (isPrivateOrReservedIp(rec.address)) {
         return {
           ok: false,
-          error: '安全限制：回调域名解析到私网、环回或保留 IP 地址，已拦截请求',
+          error: '安全限制：目标域名解析到私网、环回或保留 IP 地址，已拦截请求',
         };
       }
     }
     return { ok: true };
   } catch {
-    return { ok: false, error: '回调域名 DNS 解析失败' };
+    return { ok: false, error: '目标域名 DNS 解析失败' };
   }
 }
 
@@ -324,8 +379,59 @@ export function validateSafeSmtpHost(
   return { ok: true, host };
 }
 
+/**
+ * 校验 SMTP 主机名并执行 DNS 解析检查（防御域名指向私网地址的 SMTP SSRF）
+ */
+export async function assertSafeSmtpDns(
+  rawHost: string
+): Promise<{ ok: true; host: string } | { ok: false; error: string }> {
+  const hostCheck = validateSafeSmtpHost(rawHost);
+  if (!hostCheck.ok) return hostCheck;
+  const dnsCheck = await assertSafeOutboundDns(hostCheck.host);
+  if (!dnsCheck.ok) return dnsCheck;
+  return hostCheck;
+}
+
 export function escapeMarkdown(raw: string): string {
   return String(raw || '')
     .replace(/\r?\n/g, ' ')
     .replace(/([\\`*_\[\]()~#><])/g, '\\$1');
+}
+
+/**
+ * 对返回给管理后台前端的设置进行密钥脱敏，避免全量明文凭据下发到浏览器内存
+ */
+export function sanitizeSettingsForAdmin(settings: GatewaySettings): GatewaySettings {
+  const cloned = structuredClone(settings);
+  if (cloned.email.pass) cloned.email.pass = MASKED_SECRET_SENTINEL;
+  if (cloned.feishu.secret) cloned.feishu.secret = MASKED_SECRET_SENTINEL;
+  if (cloned.dingtalk.secret) cloned.dingtalk.secret = MASKED_SECRET_SENTINEL;
+  if (cloned.telegram.botToken) cloned.telegram.botToken = MASKED_SECRET_SENTINEL;
+  if (cloned.androidWebhookSecret) cloned.androidWebhookSecret = MASKED_SECRET_SENTINEL;
+  return cloned;
+}
+
+/**
+ * 合并前端提交的设置更新：若敏感字段仍为脱敏占位符则保留服务端原值，支持留空清除或写入新值
+ */
+export function mergeSecretField(existing: string, incoming: string | undefined): string {
+  if (incoming === undefined) return existing;
+  if (isMaskedSecret(incoming)) return existing;
+  return String(incoming).trim();
+}
+
+export function sanitizeConnectedAppsForAdmin(apps: ConnectedApp[]): ConnectedApp[] {
+  return apps.map((app) => ({
+    ...app,
+    appSecret: maskSensitiveSecret(app.appSecret),
+  }));
+}
+
+export function maskEmailForPrivacy(email: string): string {
+  const trimmed = String(email || '').trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 1) return trimmed ? '***' : '';
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  return `${local[0]}***${local.slice(-1)}@${domain}`;
 }

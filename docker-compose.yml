@@ -1,0 +1,26 @@
+services:
+  dolopay:
+    build: .
+    container_name: dolopay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DOLOPAY_DATA_DIR: /data
+    volumes:
+      - dolopay_data:/data
+      # Optional: mount static personal QR images from host
+      # - ./public/qrcodes:/app/public/qrcodes:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  dolopay_data:

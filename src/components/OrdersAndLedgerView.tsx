@@ -3,18 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Download,
   ExternalLink,
   RefreshCw,
   Search,
+  Shield,
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { centsToYuan, type OrderStatus } from '../core/dolopayEngine';
-import { CHANNEL_META } from '../core/seedData';
+import { centsToYuan } from '../shared/format';
+import type { OrderStatus, PaymentChannel } from '../shared/types';
+import { CHANNEL_META } from '../shared/constants';
 import type { AdminOrderRecord, AdminStatePayload } from '../types/api';
 
 interface OrdersAndLedgerViewProps {
@@ -41,6 +47,8 @@ const SETTLEMENT_LABEL: Record<string, string> = {
   ANDROID_WEBHOOK: '安卓监听自动核销',
 };
 
+const PAGE_SIZE = 20;
+
 export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   adminState,
   onApproveOrder,
@@ -50,9 +58,12 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   onOpenMobileApprovePreview,
   onRefresh,
 }) => {
-  const { metrics, orders } = adminState;
+  const { metrics, orders, securityAuditLogs = [] } = adminState;
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
+  const [channelFilter, setChannelFilter] = useState<'ALL' | PaymentChannel>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showAuditLogs, setShowAuditLogs] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -61,6 +72,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
 
   const filteredOrders = orders.filter((o) => {
     if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
+    if (channelFilter !== 'ALL' && o.channel !== channelFilter) return false;
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     return (
@@ -72,6 +84,14 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
       o.remarkCode.includes(q)
     );
   });
+
+  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedOrders = filteredOrders.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [statusFilter, channelFilter, searchQuery]);
 
   const handleAction = async (orderId: string, fn: () => Promise<void>, successText: string) => {
     setBusyId(orderId);
@@ -104,7 +124,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
       '邮箱',
       '创建时间',
     ];
-    const rows = orders.map((o) => [
+    const rows = filteredOrders.map((o) => [
       formatSafeCsvCell(o.id),
       formatSafeCsvCell(o.outTradeNo),
       formatSafeCsvCell(o.productTitle),
@@ -163,7 +183,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
             <span className="text-xs text-slate-500">笔已申报付款</span>
           </div>
           <div className="mt-2 text-xs text-slate-500">
-            支持手机端飞书 / 邮件 / 钉钉一键核销
+            支持手机端邮件 / 飞书 / 钉钉 / 企业微信一键核销
           </div>
         </div>
 
@@ -181,7 +201,14 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">累计订单 · 核销转化率</div>
+          <div className="text-xs text-slate-500 flex items-center justify-between">
+            <span>累计订单 · 核销转化率</span>
+            {adminState.storageBackend && (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                {adminState.storageBackend === 'sqlite' ? 'SQLite WAL' : 'JSON 持久化'}
+              </span>
+            )}
+          </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
               {metrics.totalOrdersCount}
@@ -251,7 +278,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                     <div className="text-[11px] text-slate-500">
                       审批推送：
                       {order.notificationLogs
-                        .slice(0, 3)
+                        .slice(0, 4)
                         .map((l) => `${l.channelName}(${l.ok ? (l.skipped ? '待配置' : '已送达') : '失败'})`)
                         .join(' · ')}
                     </div>
@@ -335,6 +362,18 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <select
+              aria-label="按渠道筛选"
+              value={channelFilter}
+              onChange={(e) => setChannelFilter(e.target.value as 'ALL' | PaymentChannel)}
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:border-blue-600"
+            >
+              <option value="ALL">全部渠道</option>
+              <option value="alipay">支付宝</option>
+              <option value="wechat">微信支付</option>
+              {adminState.settings.plugins.unionpay && <option value="unionpay">云闪付</option>}
+            </select>
+
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -342,7 +381,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="搜订单号 / 口令 / 买家..."
-                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 w-52 focus:outline-none focus:border-blue-600"
+                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 w-48 focus:outline-none focus:border-blue-600"
               />
             </div>
 
@@ -384,118 +423,200 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
             当前筛选条件下暂无订单记录
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500 font-medium">
-                  <th className="py-2.5 pr-4">订单号 / 口令</th>
-                  <th className="py-2.5 pr-4">项目与买家</th>
-                  <th className="py-2.5 pr-4">渠道</th>
-                  <th className="py-2.5 pr-4 text-right">金额</th>
-                  <th className="py-2.5 pr-4">状态与核销方式</th>
-                  <th className="py-2.5 pr-4">下游回调</th>
-                  <th className="py-2.5 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredOrders.map((order) => {
-                  const st = STATUS_LABEL[order.status];
-                  return (
-                    <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3 pr-4 align-top">
-                        <div className="font-mono font-semibold text-slate-900">{order.id}</div>
-                        <div className="font-mono text-slate-500 mt-0.5">
-                          口令 {order.remarkCode} ·{' '}
-                          {new Date(order.createdAt).toLocaleTimeString('zh-CN', { hour12: false })}
-                        </div>
-                      </td>
-                      <td className="py-3 pr-4 align-top max-w-[240px]">
-                        <div className="font-medium text-slate-900 truncate">{order.productTitle}</div>
-                        <div className="text-slate-500 truncate mt-0.5">
-                          {order.payerNickName}
-                          {order.payerEmail ? ` · ${order.payerEmail}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-3 pr-4 align-top whitespace-nowrap text-slate-700">
-                        {CHANNEL_META[order.channel].shortName}
-                      </td>
-                      <td className="py-3 pr-4 align-top text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                        ¥{centsToYuan(order.actualAmountCents)}
-                      </td>
-                      <td className="py-3 pr-4 align-top whitespace-nowrap">
-                        <div className={st.tone}>{st.text}</div>
-                        {order.settlementMethod && (
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {SETTLEMENT_LABEL[order.settlementMethod] || order.settlementMethod}
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 font-medium">
+                    <th className="py-2.5 pr-4">订单号 / 口令</th>
+                    <th className="py-2.5 pr-4">项目与买家</th>
+                    <th className="py-2.5 pr-4">渠道</th>
+                    <th className="py-2.5 pr-4 text-right">金额</th>
+                    <th className="py-2.5 pr-4">状态与核销方式</th>
+                    <th className="py-2.5 pr-4">下游回调</th>
+                    <th className="py-2.5 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {paginatedOrders.map((order) => {
+                    const st = STATUS_LABEL[order.status];
+                    return (
+                      <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3 pr-4 align-top">
+                          <div className="font-mono font-semibold text-slate-900">{order.id}</div>
+                          <div className="font-mono text-slate-500 mt-0.5">
+                            口令 {order.remarkCode} ·{' '}
+                            {new Date(order.createdAt).toLocaleTimeString('zh-CN', { hour12: false })}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-3 pr-4 align-top max-w-[180px]">
-                        <div className="text-slate-700">
-                          {order.webhookStatus === 'DELIVERED'
-                            ? '已送达'
-                            : order.webhookStatus === 'FAILED'
-                            ? '投递失败'
-                            : order.webhookStatus === 'SKIPPED'
-                            ? '未配置回调'
-                            : '待触发'}
-                        </div>
-                        {order.webhookLastResponse && (
-                          <div className="text-[11px] text-slate-400 truncate mt-0.5" title={order.webhookLastResponse}>
-                            {order.webhookLastResponse}
+                        </td>
+                        <td className="py-3 pr-4 align-top max-w-[240px]">
+                          <div className="font-medium text-slate-900 truncate">{order.productTitle}</div>
+                          <div className="text-slate-500 truncate mt-0.5">
+                            {order.payerNickName}
+                            {order.payerEmail ? ` · ${order.payerEmail}` : ''}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-3 align-top text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2.5">
-                          {(order.status === 'PENDING_PAYMENT' ||
-                            order.status === 'AWAITING_APPROVAL' ||
-                            order.status === 'EXPIRED') && (
+                        </td>
+                        <td className="py-3 pr-4 align-top whitespace-nowrap text-slate-700">
+                          {CHANNEL_META[order.channel].shortName}
+                        </td>
+                        <td className="py-3 pr-4 align-top text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                          ¥{centsToYuan(order.actualAmountCents)}
+                        </td>
+                        <td className="py-3 pr-4 align-top whitespace-nowrap">
+                          <div className={st.tone}>{st.text}</div>
+                          {order.settlementMethod && (
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {SETTLEMENT_LABEL[order.settlementMethod] || order.settlementMethod}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 pr-4 align-top max-w-[180px]">
+                          <div className="text-slate-700">
+                            {order.webhookStatus === 'DELIVERED'
+                              ? '已送达'
+                              : order.webhookStatus === 'FAILED'
+                              ? '投递失败'
+                              : order.webhookStatus === 'SKIPPED'
+                              ? '未配置回调'
+                              : '待触发'}
+                          </div>
+                          {order.webhookLastResponse && (
+                            <div className="text-[11px] text-slate-400 truncate mt-0.5" title={order.webhookLastResponse}>
+                              {order.webhookLastResponse}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 align-top text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2.5">
+                            {(order.status === 'PENDING_PAYMENT' ||
+                              order.status === 'AWAITING_APPROVAL' ||
+                              order.status === 'EXPIRED') && (
+                              <button
+                                type="button"
+                                disabled={busyId === order.id}
+                                onClick={() =>
+                                  handleAction(
+                                    order.id,
+                                    () => onApproveOrder(order.id),
+                                    `订单 ${order.id} 已人工核销放行`
+                                  )
+                                }
+                                className="text-emerald-700 font-medium hover:underline cursor-pointer"
+                              >
+                                {order.status === 'EXPIRED' ? '掉单补单' : '核销通过'}
+                              </button>
+                            )}
+                            {order.status === 'PAID' && order.notifyUrl && (
+                              <button
+                                type="button"
+                                disabled={busyId === order.id}
+                                onClick={() =>
+                                  handleAction(
+                                    order.id,
+                                    () => onRetryWebhook(order.id),
+                                    `已向 ${order.notifyUrl} 重发回调`
+                                  )
+                                }
+                                className="text-blue-600 font-medium hover:underline cursor-pointer"
+                              >
+                                重发回调
+                              </button>
+                            )}
                             <button
                               type="button"
-                              disabled={busyId === order.id}
-                              onClick={() =>
-                                handleAction(
-                                  order.id,
-                                  () => onApproveOrder(order.id),
-                                  `订单 ${order.id} 已人工核销放行`
-                                )
-                              }
-                              className="text-emerald-700 font-medium hover:underline cursor-pointer"
+                              onClick={() => onOpenMobileApprovePreview(order.id, order.approvalToken)}
+                              className="text-slate-500 hover:text-slate-900 hover:underline cursor-pointer"
                             >
-                              {order.status === 'EXPIRED' ? '掉单补单' : '核销通过'}
+                              审批页
                             </button>
-                          )}
-                          {order.status === 'PAID' && order.notifyUrl && (
-                            <button
-                              type="button"
-                              disabled={busyId === order.id}
-                              onClick={() =>
-                                handleAction(
-                                  order.id,
-                                  () => onRetryWebhook(order.id),
-                                  `已向 ${order.notifyUrl} 重发回调`
-                                )
-                              }
-                              className="text-blue-600 font-medium hover:underline cursor-pointer"
-                            >
-                              重发回调
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenMobileApprovePreview(order.id, order.approvalToken)}
-                            className="text-slate-500 hover:text-slate-900 hover:underline cursor-pointer"
-                          >
-                            审批页
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {totalPages > 1 && (
+              <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-600">
+                <span>
+                  共 {filteredOrders.length} 笔 · 第 {safePage} / {totalPages} 页
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    下一页
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Collapsible Security Audit Log Panel */}
+      <section aria-label="安全审计日志" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowAuditLogs((v) => !v)}
+          className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-slate-50/70 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+            <Shield className="w-4 h-4 text-slate-500" />
+            <span>安全审计日志（最近 {securityAuditLogs.length} 条）</span>
+          </div>
+          {showAuditLogs ? (
+            <ChevronUp className="w-4 h-4 text-slate-400" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-400" />
+          )}
+        </button>
+
+        {showAuditLogs && (
+          <div className="px-5 pb-4 border-t border-slate-100">
+            {securityAuditLogs.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">暂无安全审计事件</div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto text-xs">
+                {securityAuditLogs.map((log) => (
+                  <div key={log.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0 ${
+                          log.level === 'CRITICAL'
+                            ? 'bg-rose-100 text-rose-800'
+                            : log.level === 'WARN'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {log.level}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 shrink-0">{log.eventType}</span>
+                      <span className="text-slate-800 truncate">{log.summary}</span>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-400 shrink-0">
+                      {log.clientIp} · {new Date(log.timestamp).toLocaleString('zh-CN', { hour12: false })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>

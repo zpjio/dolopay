@@ -3,477 +3,49 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { PluginStates } from './pluginRegistry';
+import crypto from 'crypto';
+import { centsToYuan, maskSensitiveSecret, yuanToCents } from '../shared/format';
+import type {
+  AllocateAmountResult,
+  ConnectedApp,
+  DashboardMetrics,
+  DoloPayOrder,
+  FloatStrategy,
+  IntegrationProtocol,
+  MerchantWebhookEnvelope,
+  OrderStatus,
+  PaymentChannel,
+  SecurityAuditEvent,
+  WebhookNotifyPayload,
+} from '../shared/types';
 
-export type PaymentChannel = 'alipay' | 'wechat' | 'unionpay';
-
-export type OrderStatus =
-  | 'PENDING_PAYMENT'    // 待买家扫码支付
-  | 'AWAITING_APPROVAL'  // 买家已申报付款，等待飞书/邮件/钉钉审批
-  | 'PAID'               // 已核销入账
-  | 'EXPIRED'            // 超时过期
-  | 'REJECTED';          // 管理员驳回
-
-export type FloatStrategy =
-  | 'EXACT_THEN_INCREMENT'
-  | 'ALWAYS_INCREMENT'
-  | 'EXACT_THEN_DECREMENT';
-
-export type SettlementMethod =
-  | 'APPROVAL_LINK'      // 飞书/邮件/钉钉签名确认页一键核销
-  | 'MANUAL_ADMIN'       // 管理后台人工核销
-  | 'ANDROID_WEBHOOK';   // 安卓通知栏监听自动核销
-
-export type WebhookDeliveryStatus = 'IDLE' | 'DELIVERED' | 'FAILED' | 'SKIPPED';
-
-export type IntegrationProtocol =
-  | 'DOLOPAY_REST_V1'
-  | 'EPAY_COMPAT'
-  | 'STRIPE_WEBHOOK';
-
-export type ApprovalNotifierId = 'email' | 'feishu' | 'dingtalk' | 'bark' | 'telegram';
-
-export type SecurityAuditEventType =
-  | 'SIGNATURE_REJECTED'
-  | 'REPLAY_TIMESTAMP_EXPIRED'
-  | 'DUPLICATE_TX_BLOCKED'
-  | 'IP_RATE_LIMITED'
-  | 'ADMIN_LOGIN_SUCCESS'
-  | 'ADMIN_LOGIN_FAILED'
-  | 'ADMIN_BOOTSTRAPPED'
-  | 'WEBHOOK_VERIFIED'
-  | 'ORDER_APPROVED'
-  | 'ORDER_REJECTED'
-  | 'NOTIFIER_DISPATCHED';
-
-export interface SecurityAuditEvent {
-  id: string;
-  timestamp: number;
-  level: 'INFO' | 'WARN' | 'CRITICAL';
-  eventType: SecurityAuditEventType;
-  clientIp: string;
-  summary: string;
-}
-
-export interface NotificationDeliveryLog {
-  channel: ApprovalNotifierId;
-  channelName: string;
-  ok: boolean;
-  skipped?: boolean;
-  message: string;
-  sentAt: number;
-}
-
-export interface EmailSmtpConfig {
-  enabled: boolean;
-  host: string;
-  port: number;
-  secure: boolean;
-  user: string;
-  pass: string;
-  from: string;
-  adminTo: string;
-  sendBuyerReceipt: boolean;
-}
-
-export interface FeishuNotifierConfig {
-  enabled: boolean;
-  webhookUrl: string;
-  secret: string;
-}
-
-export interface DingTalkNotifierConfig {
-  enabled: boolean;
-  webhookUrl: string;
-  secret: string;
-}
-
-export interface BarkNotifierConfig {
-  pushUrl: string;
-  group: string;
-}
-
-export interface TelegramNotifierConfig {
-  botToken: string;
-  chatId: string;
-}
-
-export interface QrChannelSlot {
-  channel: PaymentChannel;
-  enabled: boolean;
-  displayName: string;
-  accountMask: string;
-  paymentTip: string;
-  uploadedFileName?: string;
-  updatedAt: number;
-}
-
-export interface ConnectedApp {
-  id: string;
-  name: string;
-  appId: string;
-  appSecret: string;
-  protocol: IntegrationProtocol;
-  notifyUrl: string;
-  returnUrl: string;
-  enabled: boolean;
-  totalOrders: number;
-  totalPaidCents: number;
-  createdAt: number;
-}
-
-export interface GatewaySettings {
-  siteTitle: string;
-  publicBaseUrl: string;
-  orderTtlSeconds: number;
-  maxPendingPerIp: number;
-  rateLimitPerMinute: number;
-  // Optional cent-float settings (active when plugins.centFloat is true)
-  floatStrategy: FloatStrategy;
-  maxFloatSteps: number;
-  // Core Default Approval Channels (simultaneous multi-channel supported)
-  email: EmailSmtpConfig;
-  feishu: FeishuNotifierConfig;
-  dingtalk: DingTalkNotifierConfig;
-  // Optional Extension Notifier Configs
-  bark: BarkNotifierConfig;
-  telegram: TelegramNotifierConfig;
-  // Optional Android Listener Webhook Config
-  androidWebhookSecret: string;
-  webhookReplayWindowSeconds: number;
-  // Modular Plugin Toggles
-  plugins: PluginStates;
-}
-
-export interface DoloPayOrder {
-  id: string;
-  outTradeNo: string;
-  appId?: string;
-  appName?: string;
-  protocol?: IntegrationProtocol;
-  attach?: string;
-  notifyUrl?: string;
-  returnUrl?: string;
-  productTitle: string;
-  channel: PaymentChannel;
-  nominalAmountCents: number;
-  actualAmountCents: number;
-  remarkCode: string;
-  payerNickName: string;
-  payerEmail: string;
-  payerMessage: string;
-  clientIp: string;
-  status: OrderStatus;
-  createdAt: number;
-  expiresAt: number;
-  paidAt?: number;
-  rejectedAt?: number;
-  settlementMethod?: SettlementMethod;
-  approvalToken: string;
-  notificationLogs: NotificationDeliveryLog[];
-  lastNotifiedAt?: number;
-  notifyCount?: number;
-  webhookStatus: WebhookDeliveryStatus;
-  webhookAttempts: number;
-  webhookLastResponse?: string;
-  deviceTransactionId?: string;
-  isDemo?: boolean;
-}
-
-export interface WebhookNotifyPayload {
-  channel: PaymentChannel;
-  amountYuan: string;
-  timestamp: number;
-  deviceTxId: string;
-  deviceName?: string;
-  sign: string;
-}
-
-export interface AllocateAmountResult {
-  ok: boolean;
-  actualAmountCents?: number;
-  floatDeltaCents?: number;
-  errorCode?: 'INVALID_AMOUNT' | 'IP_RATE_LIMITED' | 'AMOUNT_POOL_EXHAUSTED';
-  errorMessage?: string;
-}
-
-export interface DashboardMetrics {
-  paidGmvCents: number;
-  paidCount: number;
-  totalOrdersCount: number;
-  pendingPaymentCount: number;
-  pendingApprovalCount: number;
-  expiredCount: number;
-  conversionRatePercent: number;
-  channelStats: Record<
-    PaymentChannel,
-    {
-      paidCents: number;
-      paidCount: number;
-    }
-  >;
-}
-
-export interface MerchantWebhookEnvelope {
-  targetUrl: string;
-  protocol: IntegrationProtocol;
-  method: 'POST';
-  headers: Record<string, string>;
-  body: Record<string, string | number>;
-  canonicalString: string;
-  signature: string;
-  signAlgorithm: 'HMAC-SHA256' | 'MD5';
-}
-
-export function yuanToCents(yuanInput: string | number): number {
-  const cleaned = String(yuanInput).trim();
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) {
-    return NaN;
-  }
-  const [intPart, decPart = ''] = cleaned.split('.');
-  const paddedDec = (decPart + '00').slice(0, 2);
-  return parseInt(intPart, 10) * 100 + parseInt(paddedDec, 10);
-}
-
-export function centsToYuan(cents: number): string {
-  if (!Number.isFinite(cents)) return '0.00';
-  const sign = cents < 0 ? '-' : '';
-  const abs = Math.abs(Math.round(cents));
-  const yuan = Math.floor(abs / 100);
-  const rem = abs % 100;
-  return `${sign}${yuan}.${String(rem).padStart(2, '0')}`;
-}
-
-function utf8ToBytes(str: string): Uint8Array {
-  return new TextEncoder().encode(str);
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
-  }
-  return hex;
-}
-
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-function rotr32(x: number, n: number): number {
-  return (x >>> n) | (x << (32 - n));
-}
-
-export function sha256Bytes(msgBytes: Uint8Array): Uint8Array {
-  const bitLen = msgBytes.length * 8;
-  const padLen = (msgBytes.length + 9 + 63) & ~63;
-  const padded = new Uint8Array(padLen);
-  padded.set(msgBytes);
-  padded[msgBytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(padLen - 4, bitLen >>> 0, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Uint32Array(64);
-
-  for (let offset = 0; offset < padLen; offset += 64) {
-    for (let i = 0; i < 16; i++) {
-      w[i] = view.getUint32(offset + i * 4, false);
-    }
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
-  }
-
-  const out = new Uint8Array(32);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, h0, false);
-  outView.setUint32(4, h1, false);
-  outView.setUint32(8, h2, false);
-  outView.setUint32(12, h3, false);
-  outView.setUint32(16, h4, false);
-  outView.setUint32(20, h5, false);
-  outView.setUint32(24, h6, false);
-  outView.setUint32(28, h7, false);
-  return out;
-}
+export * from '../shared/types';
+export * from '../shared/format';
 
 export function sha256Hex(input: string): string {
-  return bytesToHex(sha256Bytes(utf8ToBytes(input)));
+  return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
 export function hmacSha256Hex(message: string, secretKey: string): string {
-  const blockSize = 64;
-  let keyBytes = utf8ToBytes(secretKey);
-  if (keyBytes.length > blockSize) {
-    keyBytes = sha256Bytes(keyBytes);
-  }
-  const oKeyPad = new Uint8Array(blockSize);
-  const iKeyPad = new Uint8Array(blockSize);
-  for (let i = 0; i < blockSize; i++) {
-    const k = i < keyBytes.length ? keyBytes[i] : 0;
-    oKeyPad[i] = k ^ 0x5c;
-    iKeyPad[i] = k ^ 0x36;
-  }
-
-  const msgBytes = utf8ToBytes(message);
-  const innerInput = new Uint8Array(blockSize + msgBytes.length);
-  innerInput.set(iKeyPad, 0);
-  innerInput.set(msgBytes, blockSize);
-  const innerHash = sha256Bytes(innerInput);
-
-  const outerInput = new Uint8Array(blockSize + innerHash.length);
-  outerInput.set(oKeyPad, 0);
-  outerInput.set(innerHash, blockSize);
-  return bytesToHex(sha256Bytes(outerInput));
-}
-
-const MD5_S = [
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-
-const MD5_K = new Uint32Array(64);
-for (let i = 0; i < 64; i++) {
-  MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
-}
-
-function rotl32(x: number, n: number): number {
-  return ((x << n) | (x >>> (32 - n))) >>> 0;
+  return crypto.createHmac('sha256', secretKey).update(message, 'utf8').digest('hex');
 }
 
 export function md5Hex(input: string): string {
-  const msgBytes = utf8ToBytes(input);
-  const bitLen = msgBytes.length * 8;
-  const padLen = (msgBytes.length + 9 + 63) & ~63;
-  const padded = new Uint8Array(padLen);
-  padded.set(msgBytes);
-  padded[msgBytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padLen - 8, bitLen >>> 0, true);
-  view.setUint32(padLen - 4, Math.floor(bitLen / 0x100000000), true);
-
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-
-  for (let offset = 0; offset < padLen; offset += 64) {
-    let A = a0;
-    let B = b0;
-    let C = c0;
-    let D = d0;
-
-    for (let i = 0; i < 64; i++) {
-      let F = 0;
-      let g = 0;
-      if (i < 16) {
-        F = (B & C) | (~B & D);
-        g = i;
-      } else if (i < 32) {
-        F = (D & B) | (~D & C);
-        g = (5 * i + 1) % 16;
-      } else if (i < 48) {
-        F = B ^ C ^ D;
-        g = (3 * i + 5) % 16;
-      } else {
-        F = C ^ (B | ~D);
-        g = (7 * i) % 16;
-      }
-      const m = view.getUint32(offset + g * 4, true);
-      const temp = D;
-      D = C;
-      C = B;
-      const sum = (A + F + MD5_K[i] + m) >>> 0;
-      B = (B + rotl32(sum, MD5_S[i])) >>> 0;
-      A = temp;
-    }
-
-    a0 = (a0 + A) >>> 0;
-    b0 = (b0 + B) >>> 0;
-    c0 = (c0 + C) >>> 0;
-    d0 = (d0 + D) >>> 0;
-  }
-
-  const out = new Uint8Array(16);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, a0, true);
-  outView.setUint32(4, b0, true);
-  outView.setUint32(8, c0, true);
-  outView.setUint32(12, d0, true);
-  return bytesToHex(out);
+  return crypto.createHash('md5').update(input, 'utf8').digest('hex');
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {
   if (typeof a !== 'string' || typeof b !== 'string') {
     return false;
   }
-  const lenA = a.length;
-  const lenB = b.length;
-  const maxLen = Math.max(lenA, lenB);
-  let diff = lenA ^ lenB;
-  for (let i = 0; i < maxLen; i++) {
-    const codeA = i < lenA ? a.charCodeAt(i) : 0;
-    const codeB = i < lenB ? b.charCodeAt(i) : 0;
-    diff |= codeA ^ codeB;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    // Perform a dummy constant-time compare to avoid early-return timing leak
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
   }
-  return diff === 0;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export function computeDoloPaySignature(
@@ -605,12 +177,6 @@ export function isOrderApprovalTokenValid(
   return nowMs <= expiresAtMs;
 }
 
-export function maskSensitiveSecret(secret: string): string {
-  if (!secret) return '未配置';
-  if (secret.length <= 10) return '••••••••';
-  return `${secret.slice(0, 6)}••••••••${secret.slice(-4)}`;
-}
-
 export function buildMerchantWebhookEnvelope(params: {
   order: DoloPayOrder;
   connectedApp?: ConnectedApp;
@@ -645,7 +211,7 @@ export function buildMerchantWebhookEnvelope(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': 'DoloPay-Webhook/3.0 (EPay-Compat-MD5)',
+        'User-Agent': 'DoloPay-Webhook/3.3 (EPay-Compat-MD5)',
         'X-DoloPay-Delivery-Id': `deliv_${order.id}_${order.webhookAttempts + 1}`,
       },
       body: {
@@ -1081,14 +647,56 @@ export function processWebhookNotification(params: {
   };
 }
 
+const DEFAULT_MAX_RATE_LIMIT_BUCKETS = 10_000;
+
+/**
+ * 清理过期的限流滑窗桶，防止扫描器/爬虫导致内存泄漏
+ */
+export function pruneRateLimitBuckets(
+  bucketMap: Map<string, number[]>,
+  nowMs: number,
+  windowMs = 60_000
+): number {
+  const windowStart = nowMs - windowMs;
+  let pruned = 0;
+  for (const [key, timestamps] of bucketMap.entries()) {
+    const active = timestamps.filter((ts) => ts > windowStart);
+    if (active.length === 0) {
+      bucketMap.delete(key);
+      pruned++;
+    } else if (active.length !== timestamps.length) {
+      bucketMap.set(key, active);
+    }
+  }
+  return pruned;
+}
+
 export function checkSlidingWindowRateLimit(params: {
   bucketMap: Map<string, number[]>;
   clientIp: string;
   limitPerMinute: number;
   nowMs: number;
+  maxBuckets?: number;
 }): { allowed: boolean; currentCount: number; retryAfterSeconds: number } {
-  const { bucketMap, clientIp, limitPerMinute, nowMs } = params;
+  const {
+    bucketMap,
+    clientIp,
+    limitPerMinute,
+    nowMs,
+    maxBuckets = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+  } = params;
   const windowStart = nowMs - 60_000;
+
+  if (!bucketMap.has(clientIp) && bucketMap.size >= maxBuckets) {
+    pruneRateLimitBuckets(bucketMap, nowMs, 60_000);
+    if (bucketMap.size >= maxBuckets) {
+      const oldestKey = bucketMap.keys().next().value;
+      if (oldestKey !== undefined) {
+        bucketMap.delete(oldestKey);
+      }
+    }
+  }
+
   const history = (bucketMap.get(clientIp) || []).filter((ts) => ts > windowStart);
 
   if (history.length >= limitPerMinute) {
@@ -1150,3 +758,5 @@ export function calculateDashboardMetrics(orders: DoloPayOrder[], _nowMs?: numbe
     channelStats,
   };
 }
+
+export { maskSensitiveSecret };

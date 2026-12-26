@@ -11,7 +11,7 @@ import type {
   PaymentChannel,
   QrChannelSlot,
   SecurityAuditEvent,
-} from '../core/dolopayEngine';
+} from '../shared/types';
 import type { OptionalPluginId, PluginDescriptor } from '../core/pluginRegistry';
 
 export interface QrSlotWithImage extends QrChannelSlot {
@@ -49,7 +49,8 @@ export interface AdminOrderRecord extends DoloPayOrder {
 
 export interface AdminStatePayload {
   detectedBaseUrl: string;
-  authMode: 'ENV_PASSWORD' | 'CLAIMED_HASH' | 'NEEDS_BOOTSTRAP';
+  storageBackend?: 'sqlite' | 'json';
+  authMode?: 'ENV_PASSWORD' | 'CLAIMED_HASH' | 'NEEDS_BOOTSTRAP';
   metrics: DashboardMetrics;
   settings: GatewaySettings;
   pluginRegistry: PluginDescriptor[];
@@ -57,5 +58,5 @@ export interface AdminStatePayload {
   qrSlots: Record<PaymentChannel, QrSlotWithImage>;
   connectedApps: ConnectedApp[];
   orders: AdminOrderRecord[];
-  auditLogs: SecurityAuditEvent[];
+  securityAuditLogs: SecurityAuditEvent[];
 }

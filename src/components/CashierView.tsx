@@ -9,14 +9,15 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ImageOff,
   Loader2,
   RefreshCw,
   Send,
   XCircle,
 } from 'lucide-react';
-import type { PaymentChannel } from '../core/dolopayEngine';
-import { CHANNEL_META } from '../core/seedData';
+import type { PaymentChannel } from '../shared/types';
+import { CHANNEL_META } from '../shared/constants';
 import type { PublicCashierConfig, PublicOrderStatus } from '../types/api';
 
 interface CashierViewProps {
@@ -51,6 +52,7 @@ export const CashierView: React.FC<CashierViewProps> = ({
 
   const [activeOrder, setActiveOrder] = useState<PublicOrderStatus | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [liveMode, setLiveMode] = useState<'sse' | 'poll'>('sse');
 
   // Sync selected channel if enabled channels change
   useEffect(() => {
@@ -83,7 +85,7 @@ export const CashierView: React.FC<CashierViewProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  // Poll order status every 3s while awaiting payment or approval
+  // Real-time SSE subscription with automatic fallback to 3s polling
   useEffect(() => {
     if (
       !activeOrder ||
@@ -92,20 +94,61 @@ export const CashierView: React.FC<CashierViewProps> = ({
       return;
     }
 
-    const poll = setInterval(async () => {
-      try {
-        const resp = await fetch(`/api/v1/orders/${encodeURIComponent(activeOrder.orderId)}/status`);
-        if (!resp.ok) return;
-        const body = await resp.json();
-        if (body.code === 0 && body.data) {
-          setActiveOrder(body.data);
-        }
-      } catch {
-        // ignore transient network errors
-      }
-    }, 3000);
+    const orderId = activeOrder.orderId;
+    let eventSource: EventSource | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
 
-    return () => clearInterval(poll);
+    const startPolling = () => {
+      if (closed || pollTimer) return;
+      setLiveMode('poll');
+      pollTimer = setInterval(async () => {
+        try {
+          const resp = await fetch(`/api/v1/orders/${encodeURIComponent(orderId)}/status`);
+          if (!resp.ok) return;
+          const body = await resp.json();
+          if (body.code === 0 && body.data) {
+            setActiveOrder(body.data);
+          }
+        } catch {
+          // ignore transient network errors
+        }
+      }, 3000);
+    };
+
+    if (typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource(`/api/v1/orders/${encodeURIComponent(orderId)}/events`);
+        setLiveMode('sse');
+        eventSource.addEventListener('status', (evt) => {
+          try {
+            const payload = JSON.parse((evt as MessageEvent).data) as PublicOrderStatus;
+            if (payload && payload.orderId === orderId) {
+              setActiveOrder(payload);
+            }
+          } catch {
+            // ignore malformed event
+          }
+        });
+        eventSource.onerror = () => {
+          if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+          }
+          startPolling();
+        };
+      } catch {
+        startPolling();
+      }
+    } else {
+      startPolling();
+    }
+
+    return () => {
+      closed = true;
+      if (eventSource) eventSource.close();
+      if (pollTimer) clearInterval(pollTimer);
+    };
   }, [activeOrder?.orderId, activeOrder?.status]);
 
   const handleCopy = (text: string, key: string) => {
@@ -396,7 +439,7 @@ export const CashierView: React.FC<CashierViewProps> = ({
                   确认左侧金额后，点击「生成收款二维码」
                 </h2>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  系统会生成专属 6 位付款口令。付款完成后点击「我已支付」，站长将在手机端收到飞书 / 邮件 / 钉钉审批卡片，确认后本页自动更新。
+                  系统会生成专属 6 位付款口令。付款完成后点击「我已支付」，站长将在手机端收到邮件 / 飞书 / 钉钉 / 企业微信审批卡片，确认后本页实时同步更新。
                 </p>
               </div>
 
@@ -504,14 +547,24 @@ export const CashierView: React.FC<CashierViewProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
                 <div className="md:col-span-5 flex flex-col items-center">
                   {activeQrSlot?.hasImage && activeQrSlot.imageUrl ? (
-                    <div className="p-3 bg-white border border-slate-200 rounded-xl">
-                      <img
-                        src={activeQrSlot.imageUrl}
-                        alt={`${CHANNEL_META[activeOrder.channel].shortName}收款二维码`}
-                        referrerPolicy="no-referrer"
-                        className="w-52 h-52 object-contain rounded-lg"
-                      />
-                    </div>
+                    <>
+                      <div className="p-3 bg-white border border-slate-200 rounded-xl">
+                        <img
+                          src={activeQrSlot.imageUrl}
+                          alt={`${CHANNEL_META[activeOrder.channel].shortName}收款二维码`}
+                          referrerPolicy="no-referrer"
+                          className="w-52 h-52 object-contain rounded-lg"
+                        />
+                      </div>
+                      <a
+                        href={activeQrSlot.imageUrl}
+                        download={`dolopay-${activeOrder.channel}-qrcode.png`}
+                        className="mt-2.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        保存收款码图片（手机扫码用）
+                      </a>
+                    </>
                   ) : (
                     <div className="w-52 h-52 rounded-xl border border-dashed border-amber-300 bg-amber-50/50 flex flex-col items-center justify-center p-4 text-center space-y-2">
                       <ImageOff className="w-7 h-7 text-amber-600" />
@@ -529,7 +582,7 @@ export const CashierView: React.FC<CashierViewProps> = ({
                       </button>
                     </div>
                   )}
-                  <p className="text-xs text-slate-500 mt-2.5 text-center">
+                  <p className="text-xs text-slate-500 mt-2 text-center">
                     {CHANNEL_META[activeOrder.channel].appHint}
                   </p>
                   {activeQrSlot?.accountMask && (
@@ -618,7 +671,9 @@ export const CashierView: React.FC<CashierViewProps> = ({
                       </div>
                       <p className="text-xs text-amber-800 leading-relaxed">
                         {notifyFeedback ||
-                          '站长在手机点击审批确认后，本页面每 3 秒自动同步状态，无需手动刷新。'}
+                          (liveMode === 'sse'
+                            ? '已建立实时状态推送连接，站长在手机点击确认后将秒级同步，无需手动刷新。'
+                            : '站长在手机点击审批确认后，本页面每 3 秒自动同步状态，无需手动刷新。')}
                       </p>
                       <button
                         type="button"

@@ -6,6 +6,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   yuanToCents,
   centsToYuan,
@@ -21,23 +24,34 @@ import {
   verifyOrderApprovalToken,
   isOrderApprovalTokenValid,
   checkSlidingWindowRateLimit,
+  pruneRateLimitBuckets,
   buildMerchantWebhookEnvelope,
   allocatePayableAmount,
   sweepExpiredOrders,
   processWebhookNotification,
   calculateDashboardMetrics,
+  MASKED_SECRET_SENTINEL,
   type ConnectedApp,
   type DoloPayOrder,
 } from './dolopayEngine';
 import { resolvePluginStates } from './pluginRegistry';
+import { createInitialGatewaySettings } from './seedData';
 import {
+  decryptSecretValue,
+  encryptSecretValue,
+  hashAdminPassword,
   escapeMarkdown,
   isPrivateOrReservedIp,
+  maskEmailForPrivacy,
+  mergeSecretField,
+  parseTrustProxySetting,
   sanitizeOriginFromHeaders,
+  sanitizeSettingsForAdmin,
   validateSafeHttpUrl,
   validateSafeOutboundUrl,
   validateSafeSmtpHost,
 } from '../server/security';
+import { GatewayStateStore } from '../server/stateStore';
 
 function createDummyOrder(overrides: Partial<DoloPayOrder>): DoloPayOrder {
   const now = 1_700_000_000_000;
@@ -168,6 +182,7 @@ test('security validators block SSRF, unsafe returnUrl protocols, and Host Heade
   assert.equal(validateSafeHttpUrl('data:text/html,<script>alert(1)</script>').ok, false);
 
   assert.equal(validateSafeOutboundUrl('https://open.feishu.cn/open-apis/bot/v2/hook/123', ['open.feishu.cn']).ok, true);
+  assert.equal(validateSafeOutboundUrl('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc', ['qyapi.weixin.qq.com']).ok, true);
   assert.equal(validateSafeOutboundUrl('http://127.0.0.1:8080/internal').ok, false);
   assert.equal(validateSafeOutboundUrl('http://169.254.169.254/latest/meta-data/').ok, false);
   assert.equal(validateSafeOutboundUrl('http://[::ffff:127.0.0.1]/admin').ok, false);
@@ -392,7 +407,7 @@ test('Android webhook requires deviceTxId, supports v2 signature, and rejects am
   assert.equal(okV2.matchedOrder?.id, 'DP_A');
 });
 
-test('security helpers validate private IPs, SMTP hosts, and escape Markdown', () => {
+test('security helpers validate private IPs, SMTP hosts, trust proxy, encryption, and secret masking', () => {
   assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
   assert.equal(isPrivateOrReservedIp('10.0.0.5'), true);
   assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
@@ -410,4 +425,113 @@ test('security helpers validate private IPs, SMTP hosts, and escape Markdown', (
   const escaped = escapeMarkdown('[click](https://evil.com)\n**bold**');
   assert.equal(escaped.includes('\n'), false);
   assert.equal(escaped.includes('\\[click\\]'), true);
+
+  // Trust proxy parsing
+  assert.equal(parseTrustProxySetting(undefined), false);
+  assert.equal(parseTrustProxySetting('false'), false);
+  assert.equal(parseTrustProxySetting('true'), 1);
+  assert.equal(parseTrustProxySetting('2'), 2);
+
+  // AES-256-GCM secret encryption round-trip
+  const masterKey = 'super-strong-master-key-for-test-only';
+  const encrypted = encryptSecretValue('my_smtp_password_123', masterKey);
+  assert.equal(encrypted.startsWith('enc:v1:'), true);
+  assert.equal(decryptSecretValue(encrypted, masterKey), 'my_smtp_password_123');
+  assert.equal(decryptSecretValue('plaintext_pass', masterKey), 'plaintext_pass');
+
+  // Admin settings secret masking & merge preservation
+  const settings = createInitialGatewaySettings({ androidWebhookSecret: 'test_android_sec' });
+  settings.email.pass = 'smtp_secret_999';
+  settings.feishu.secret = 'feishu_sec_888';
+  const sanitized = sanitizeSettingsForAdmin(settings);
+  assert.equal(sanitized.email.pass, MASKED_SECRET_SENTINEL);
+  assert.equal(sanitized.feishu.secret, MASKED_SECRET_SENTINEL);
+  assert.equal(mergeSecretField('smtp_secret_999', MASKED_SECRET_SENTINEL), 'smtp_secret_999');
+  assert.equal(mergeSecretField('smtp_secret_999', 'new_pass_777'), 'new_pass_777');
+  assert.equal(mergeSecretField('smtp_secret_999', ''), '');
+
+  // Privacy email masking
+  assert.equal(maskEmailForPrivacy('alice@example.com'), 'a***e@example.com');
+  assert.equal(maskEmailForPrivacy(''), '');
+});
+
+test('pruneRateLimitBuckets evicts expired entries and caps total keys', () => {
+  const bucket = new Map<string, number[]>();
+  const base = 1_700_000_000_000;
+  for (let i = 0; i < 10; i++) {
+    checkSlidingWindowRateLimit({
+      bucketMap: bucket,
+      clientIp: `192.0.2.${i}`,
+      limitPerMinute: 5,
+      nowMs: base,
+      maxBuckets: 5,
+    });
+  }
+  assert.equal(bucket.size <= 5, true);
+
+  const removed = pruneRateLimitBuckets(bucket, base + 120_000, 60_000);
+  assert.equal(removed, bucket.size === 0 ? removed : 0);
+  assert.equal(bucket.size, 0);
+});
+
+test('GatewayStateStore persists > 500 orders without truncation and encrypts secrets with masterKey', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dolopay-store-test-'));
+  try {
+    const prevStorage = process.env.DOLOPAY_STORAGE;
+    process.env.DOLOPAY_STORAGE = 'json';
+    const store = new GatewayStateStore(tmpDir, 'test_master_key_32_bytes_minimum');
+    await store.init();
+    const settings = createInitialGatewaySettings({ androidWebhookSecret: 'test_android_sec' });
+    settings.email.pass = 'secret_smtp_pass';
+    const manyOrders: DoloPayOrder[] = Array.from({ length: 550 }, (_, i) =>
+      createDummyOrder({ id: `DP_BULK_${i}`, outTradeNo: `OUT_${i}` })
+    );
+
+    await store.scheduleSave({
+      adminPasswordHash: hashAdminPassword('StrongTestPass123!'),
+      sessionSecret: 'dpsess_test',
+      approvalSecret: 'dpap_test',
+      trustedAdminOrigin: 'https://pay.example.com',
+      settings,
+      qrSlots: {
+        alipay: { channel: 'alipay', enabled: true, displayName: '支付宝', accountMask: '', paymentTip: '', updatedAt: 1 },
+        wechat: { channel: 'wechat', enabled: true, displayName: '微信', accountMask: '', paymentTip: '', updatedAt: 1 },
+        unionpay: { channel: 'unionpay', enabled: false, displayName: '云闪付', accountMask: '', paymentTip: '', updatedAt: 1 },
+      },
+      connectedApps: [
+        {
+          id: 'app_1',
+          name: 'Test',
+          appId: 'dp_test',
+          appSecret: 'sec_plain_abc',
+          protocol: 'DOLOPAY_REST_V1',
+          notifyUrl: '',
+          returnUrl: '',
+          enabled: true,
+          totalOrders: 0,
+          totalPaidCents: 0,
+          createdAt: 1,
+        },
+      ],
+      orders: manyOrders,
+      securityAuditLogs: [],
+    });
+
+    // Verify raw secrets file does not contain plaintext
+    const rawSecrets = fs.readFileSync(path.join(tmpDir, 'dolopay-secrets.json'), 'utf8');
+    assert.equal(rawSecrets.includes('secret_smtp_pass'), false);
+    assert.equal(rawSecrets.includes('sec_plain_abc'), false);
+
+    await store.flush();
+    // Reload and verify all 550 orders + decrypted secrets
+    const loaded = store.load();
+    assert.ok(loaded);
+    assert.equal(loaded.orders?.length, 550);
+    assert.equal(loaded.settings?.email.pass, 'secret_smtp_pass');
+    assert.equal(loaded.connectedApps?.[0].appSecret, 'sec_plain_abc');
+    if (prevStorage === undefined) delete process.env.DOLOPAY_STORAGE;
+    else process.env.DOLOPAY_STORAGE = prevStorage;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

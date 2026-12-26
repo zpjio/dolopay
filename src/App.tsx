@@ -3,22 +3,38 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import type {
   ApprovalNotifierId,
   GatewaySettings,
   IntegrationProtocol,
   PaymentChannel,
-} from './core/dolopayEngine';
+} from './shared/types';
 import type { AdminStatePayload, PublicCashierConfig } from './types/api';
 import { CashierView } from './components/CashierView';
-import { MobileApprovePage } from './components/MobileApprovePage';
-import { OrdersAndLedgerView } from './components/OrdersAndLedgerView';
-import { QrCodeSetupView } from './components/QrCodeSetupView';
-import { ApprovalAndPluginsView } from './components/ApprovalAndPluginsView';
+
+const MobileApprovePage = lazy(() =>
+  import('./components/MobileApprovePage').then((m) => ({ default: m.MobileApprovePage }))
+);
+const OrdersAndLedgerView = lazy(() =>
+  import('./components/OrdersAndLedgerView').then((m) => ({ default: m.OrdersAndLedgerView }))
+);
+const QrCodeSetupView = lazy(() =>
+  import('./components/QrCodeSetupView').then((m) => ({ default: m.QrCodeSetupView }))
+);
+const ApprovalAndPluginsView = lazy(() =>
+  import('./components/ApprovalAndPluginsView').then((m) => ({ default: m.ApprovalAndPluginsView }))
+);
 
 type ActiveTab = 'cashier' | 'orders' | 'qrcodes' | 'settings';
+
+const LazyFallback = () => (
+  <div className="bg-white border border-slate-200 rounded-xl p-10 flex items-center justify-center gap-2 text-sm text-slate-500">
+    <Loader2 className="w-4 h-4 animate-spin" />
+    正在加载视图模块...
+  </div>
+);
 
 export default function App() {
   // Detect standalone mobile approval confirmation route (/approve?orderId=...&token=...)
@@ -143,8 +159,8 @@ export default function App() {
     setAuthError(null);
 
     if (authMode === 'NEEDS_BOOTSTRAP') {
-      if (passwordInput.trim().length < 6) {
-        setAuthError('请设置至少 6 位的管理员口令');
+      if (passwordInput.trim().length < 10) {
+        setAuthError('请设置至少 10 位的管理员口令');
         return;
       }
       if (passwordInput !== confirmPasswordInput) {
@@ -198,19 +214,21 @@ export default function App() {
     }
   };
 
-  // Render standalone Mobile Approval Confirmation Page when opened via Feishu / Email / DingTalk link
+  // Render standalone Mobile Approval Confirmation Page when opened via Feishu / Email / DingTalk / WeCom link
   if (approveRoute) {
     return (
-      <MobileApprovePage
-        orderId={approveRoute.orderId}
-        token={approveRoute.token}
-        onExitToHome={() => {
-          setApproveRoute(null);
-          window.history.replaceState({}, '', '/');
-          void fetchPublicConfig();
-          if (adminToken) void fetchAdminState();
-        }}
-      />
+      <Suspense fallback={<LazyFallback />}>
+        <MobileApprovePage
+          orderId={approveRoute.orderId}
+          token={approveRoute.token}
+          onExitToHome={() => {
+            setApproveRoute(null);
+            window.history.replaceState({}, '', '/');
+            void fetchPublicConfig();
+            if (adminToken) void fetchAdminState();
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -318,7 +336,7 @@ export default function App() {
               <form onSubmit={handleAdminAuthSubmit} className="space-y-3.5">
                 <div>
                   <label htmlFor="admin-pwd" className="block text-xs font-medium text-slate-700 mb-1">
-                    {authMode === 'NEEDS_BOOTSTRAP' ? '设置管理员口令（至少 6 位）' : '管理员口令'}
+                    {authMode === 'NEEDS_BOOTSTRAP' ? '设置管理员口令（至少 10 位）' : '管理员口令'}
                   </label>
                   <input
                     id="admin-pwd"
@@ -326,7 +344,7 @@ export default function App() {
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
                     placeholder={
-                      authMode === 'NEEDS_BOOTSTRAP' ? '输入您自定义的管理口令' : '输入管理员口令'
+                      authMode === 'NEEDS_BOOTSTRAP' ? '输入至少 10 位管理口令' : '输入管理员口令'
                     }
                     className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
                   />
@@ -378,134 +396,156 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'orders' && adminToken && adminState && (
-          <OrdersAndLedgerView
-            adminState={adminState}
-            onApproveOrder={async (orderId) => {
-              await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/approve`, {
-                method: 'POST',
-              });
-              await fetchAdminState();
-            }}
-            onRejectOrder={async (orderId) => {
-              await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/reject`, {
-                method: 'POST',
-              });
-              await fetchAdminState();
-            }}
-            onRetryWebhook={async (orderId) => {
-              await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/retry-webhook`, {
-                method: 'POST',
-              });
-              await fetchAdminState();
-            }}
-            onClearDemoOrders={async () => {
-              await adminFetch('/api/v1/admin/orders/clear-demo', { method: 'POST' });
-              await fetchAdminState();
-            }}
-            onOpenMobileApprovePreview={(orderId, token) => {
-              setApproveRoute({ orderId, token });
-              window.history.pushState(
-                {},
-                '',
-                `/approve?orderId=${encodeURIComponent(orderId)}&token=${encodeURIComponent(token)}`
-              );
-            }}
-            onRefresh={() => fetchAdminState()}
-          />
-        )}
+        <Suspense fallback={<LazyFallback />}>
+          {activeTab === 'orders' && adminToken && adminState && (
+            <OrdersAndLedgerView
+              adminState={adminState}
+              onApproveOrder={async (orderId) => {
+                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/approve`, {
+                  method: 'POST',
+                });
+                await fetchAdminState();
+              }}
+              onRejectOrder={async (orderId) => {
+                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/reject`, {
+                  method: 'POST',
+                });
+                await fetchAdminState();
+              }}
+              onRetryWebhook={async (orderId) => {
+                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/retry-webhook`, {
+                  method: 'POST',
+                });
+                await fetchAdminState();
+              }}
+              onClearDemoOrders={async () => {
+                await adminFetch('/api/v1/admin/orders/clear-demo', { method: 'POST' });
+                await fetchAdminState();
+              }}
+              onOpenMobileApprovePreview={(orderId, token) => {
+                setApproveRoute({ orderId, token });
+                window.history.pushState(
+                  {},
+                  '',
+                  `/approve?orderId=${encodeURIComponent(orderId)}&token=${encodeURIComponent(token)}`
+                );
+              }}
+              onRefresh={() => fetchAdminState()}
+            />
+          )}
 
-        {activeTab === 'qrcodes' && adminToken && adminState && (
-          <QrCodeSetupView
-            adminState={adminState}
-            onUploadQrImage={async (channel: PaymentChannel, dataUrl: string) => {
-              const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}/upload`, {
-                method: 'POST',
-                body: JSON.stringify({ dataUrl }),
-              });
-              if (ok) {
-                await fetchAdminState();
-                await fetchPublicConfig();
-              }
-              return { ok, msg: body.msg || (ok ? '上传成功' : '上传失败') };
-            }}
-            onDeleteQrImage={async (channel: PaymentChannel) => {
-              const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}/image`, {
-                method: 'DELETE',
-              });
-              if (ok) {
-                await fetchAdminState();
-                await fetchPublicConfig();
-              }
-              return { ok, msg: body.msg || (ok ? '已清除' : '操作失败') };
-            }}
-            onUpdateQrMeta={async (channel, patch) => {
-              const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}`, {
-                method: 'PUT',
-                body: JSON.stringify(patch),
-              });
-              if (ok) {
-                await fetchAdminState();
-                await fetchPublicConfig();
-              }
-              return { ok, msg: body.msg || (ok ? '已保存' : '保存失败') };
-            }}
-            onNavigateToPlugins={() => setActiveTab('settings')}
-          />
-        )}
+          {activeTab === 'qrcodes' && adminToken && adminState && (
+            <QrCodeSetupView
+              adminState={adminState}
+              onUploadQrImage={async (channel: PaymentChannel, dataUrl: string) => {
+                const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}/upload`, {
+                  method: 'POST',
+                  body: JSON.stringify({ dataUrl }),
+                });
+                if (ok) {
+                  await fetchAdminState();
+                  await fetchPublicConfig();
+                }
+                return { ok, msg: body.msg || (ok ? '上传成功' : '上传失败') };
+              }}
+              onDeleteQrImage={async (channel: PaymentChannel) => {
+                const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}/image`, {
+                  method: 'DELETE',
+                });
+                if (ok) {
+                  await fetchAdminState();
+                  await fetchPublicConfig();
+                }
+                return { ok, msg: body.msg || (ok ? '已清除' : '操作失败') };
+              }}
+              onUpdateQrMeta={async (channel, patch) => {
+                const { ok, body } = await adminFetch(`/api/v1/admin/qrcodes/${channel}`, {
+                  method: 'PUT',
+                  body: JSON.stringify(patch),
+                });
+                if (ok) {
+                  await fetchAdminState();
+                  await fetchPublicConfig();
+                }
+                return { ok, msg: body.msg || (ok ? '已保存' : '保存失败') };
+              }}
+              onNavigateToPlugins={() => setActiveTab('settings')}
+            />
+          )}
 
-        {activeTab === 'settings' && adminToken && adminState && (
-          <ApprovalAndPluginsView
-            adminState={adminState}
-            onSaveSettings={async (patch: Partial<GatewaySettings>) => {
-              const { ok, body } = await adminFetch('/api/v1/admin/settings', {
-                method: 'PUT',
-                body: JSON.stringify(patch),
-              });
-              if (ok) {
-                await fetchAdminState();
-                await fetchPublicConfig();
-              }
-              return { ok, msg: body.msg || (ok ? '已保存' : '保存失败') };
-            }}
-            onTestNotifier={async (channel: ApprovalNotifierId) => {
-              const { ok, body } = await adminFetch('/api/v1/admin/notifications/test', {
-                method: 'POST',
-                body: JSON.stringify({ channel }),
-              });
-              return { ok, msg: body.msg || (ok ? '测试发送成功' : '测试发送失败') };
-            }}
-            onCreateApp={async (payload: {
-              name: string;
-              protocol: IntegrationProtocol;
-              notifyUrl: string;
-              returnUrl: string;
-            }) => {
-              const { ok, body } = await adminFetch('/api/v1/admin/apps', {
-                method: 'POST',
-                body: JSON.stringify(payload),
-              });
-              if (ok) await fetchAdminState();
-              return { ok, msg: body.msg || (ok ? '创建成功' : '创建失败') };
-            }}
-            onUpdateApp={async (id, patch) => {
-              const { ok, body } = await adminFetch(`/api/v1/admin/apps/${encodeURIComponent(id)}`, {
-                method: 'PATCH',
-                body: JSON.stringify(patch),
-              });
-              if (ok) await fetchAdminState();
-              return { ok, msg: body.msg || (ok ? '已更新' : '更新失败') };
-            }}
-            onRotateAppSecret={async (id) => {
-              const { ok, body } = await adminFetch(
-                `/api/v1/admin/apps/${encodeURIComponent(id)}/rotate-secret`,
-                { method: 'POST' }
-              );
-              if (ok) await fetchAdminState();
-              return { ok, msg: body.msg || (ok ? '密钥已重置' : '操作失败') };
-            }}
-          />
-        )}
+          {activeTab === 'settings' && adminToken && adminState && (
+            <ApprovalAndPluginsView
+              adminState={adminState}
+              onSaveSettings={async (patch: Partial<GatewaySettings>) => {
+                const { ok, body } = await adminFetch('/api/v1/admin/settings', {
+                  method: 'PUT',
+                  body: JSON.stringify(patch),
+                });
+                if (ok) {
+                  await fetchAdminState();
+                  await fetchPublicConfig();
+                }
+                return { ok, msg: body.msg || (ok ? '已保存' : '保存失败') };
+              }}
+              onTestNotifier={async (channel: ApprovalNotifierId) => {
+                const { ok, body } = await adminFetch('/api/v1/admin/notifications/test', {
+                  method: 'POST',
+                  body: JSON.stringify({ channel }),
+                });
+                return { ok, msg: body.msg || (ok ? '测试发送成功' : '测试发送失败') };
+              }}
+              onCreateApp={async (payload: {
+                name: string;
+                protocol: IntegrationProtocol;
+                notifyUrl: string;
+                returnUrl: string;
+              }) => {
+                const { ok, body } = await adminFetch('/api/v1/admin/apps', {
+                  method: 'POST',
+                  body: JSON.stringify(payload),
+                });
+                if (ok) await fetchAdminState();
+                return {
+                  ok,
+                  msg: body.msg || (ok ? '创建成功' : '创建失败'),
+                  appSecret: body.data?.appSecret as string | undefined,
+                  appId: body.data?.appId as string | undefined,
+                };
+              }}
+              onUpdateApp={async (id, patch) => {
+                const { ok, body } = await adminFetch(`/api/v1/admin/apps/${encodeURIComponent(id)}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify(patch),
+                });
+                if (ok) await fetchAdminState();
+                return { ok, msg: body.msg || (ok ? '已更新' : '更新失败') };
+              }}
+              onRotateAppSecret={async (id) => {
+                const { ok, body } = await adminFetch(
+                  `/api/v1/admin/apps/${encodeURIComponent(id)}/rotate-secret`,
+                  { method: 'POST' }
+                );
+                if (ok) await fetchAdminState();
+                return {
+                  ok,
+                  msg: body.msg || (ok ? '密钥已重置' : '操作失败'),
+                  appSecret: body.data?.appSecret as string | undefined,
+                };
+              }}
+              onChangePassword={async (currentPassword: string, newPassword: string) => {
+                const { ok, body } = await adminFetch('/api/v1/admin/change-password', {
+                  method: 'POST',
+                  body: JSON.stringify({ currentPassword, newPassword }),
+                });
+                if (ok && body.data?.token) {
+                  setAdminToken(body.data.token);
+                  await fetchAdminState(body.data.token);
+                }
+                return { ok, msg: body.msg || (ok ? '口令已更新' : '修改失败') };
+              }}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Quiet Footer */}
