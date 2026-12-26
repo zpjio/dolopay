@@ -109,7 +109,7 @@ export function resolvePluginStates(
   stored?: Partial<PluginStates>,
   envEnabledCsv?: string,
   envDisabledCsv?: string
-): { states: PluginStates; lockedDisabled: OptionalPluginId[] } {
+): { states: PluginStates; lockedDisabled: OptionalPluginId[]; lockedEnabled: OptionalPluginId[] } {
   const states: PluginStates = {
     ...createDefaultPluginStates(),
     ...(stored || {}),
@@ -117,11 +117,13 @@ export function resolvePluginStates(
 
   const validIds = new Set<string>(OPTIONAL_PLUGIN_REGISTRY.map((p) => p.id));
 
+  const lockedEnabled: OptionalPluginId[] = [];
   if (envEnabledCsv && envEnabledCsv.trim()) {
     for (const raw of envEnabledCsv.split(',')) {
       const id = raw.trim() as OptionalPluginId;
       if (validIds.has(id)) {
         states[id] = true;
+        if (!lockedEnabled.includes(id)) lockedEnabled.push(id);
       }
     }
   }
@@ -132,10 +134,12 @@ export function resolvePluginStates(
       const id = raw.trim() as OptionalPluginId;
       if (validIds.has(id)) {
         states[id] = false;
-        lockedDisabled.push(id);
+        if (!lockedDisabled.includes(id)) lockedDisabled.push(id);
+        const idx = lockedEnabled.indexOf(id);
+        if (idx >= 0) lockedEnabled.splice(idx, 1);
       }
     }
   }
 
-  return { states, lockedDisabled };
+  return { states, lockedDisabled, lockedEnabled };
 }

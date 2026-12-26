@@ -3,13 +3,16 @@
  * SPDX-License-Identifier: MIT
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
+  Copy,
   Download,
   ExternalLink,
   Loader2,
@@ -17,6 +20,9 @@ import {
   Search,
   Shield,
   Trash2,
+  TrendingUp,
+  Wallet,
+  X,
   XCircle,
 } from 'lucide-react';
 import { centsToYuan } from '../shared/format';
@@ -36,23 +42,45 @@ interface OrdersPageQuery {
   q: string;
 }
 
+type ActionResult = { ok: boolean; msg?: string } | void;
+
 interface OrdersAndLedgerViewProps {
   adminState: AdminStatePayload;
   onFetchOrdersPage?: (params: OrdersPageQuery) => Promise<PaginatedAdminOrdersPayload | null>;
-  onApproveOrder: (orderId: string) => Promise<void>;
-  onRejectOrder: (orderId: string) => Promise<void>;
-  onRetryWebhook: (orderId: string) => Promise<void>;
-  onClearDemoOrders: () => Promise<void>;
+  onApproveOrder: (orderId: string) => Promise<ActionResult>;
+  onRejectOrder: (orderId: string) => Promise<ActionResult>;
+  onRetryWebhook: (orderId: string) => Promise<ActionResult>;
+  onClearDemoOrders: () => Promise<ActionResult>;
   onOpenMobileApprovePreview: (orderId: string, token: string) => void;
   onRefresh: () => Promise<void>;
 }
 
-const STATUS_LABEL: Record<OrderStatus, { text: string; tone: string }> = {
-  PENDING_PAYMENT: { text: '待扫码支付', tone: 'text-blue-700' },
-  AWAITING_APPROVAL: { text: '已申报 · 待核销', tone: 'text-amber-700 font-semibold' },
-  PAID: { text: '已核销入账', tone: 'text-emerald-700 font-semibold' },
-  EXPIRED: { text: '已超时关闭', tone: 'text-slate-500' },
-  REJECTED: { text: '已驳回', tone: 'text-rose-600 font-medium' },
+const STATUS_BADGE: Record<OrderStatus, { text: string; badge: string; dot: string }> = {
+  PENDING_PAYMENT: {
+    text: '待扫码支付',
+    badge: 'bg-blue-50 text-blue-700 border-blue-200',
+    dot: 'bg-blue-500',
+  },
+  AWAITING_APPROVAL: {
+    text: '已申报 · 待核销',
+    badge: 'bg-amber-50 text-amber-800 border-amber-200 font-semibold',
+    dot: 'bg-amber-500',
+  },
+  PAID: {
+    text: '已核销入账',
+    badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold',
+    dot: 'bg-emerald-500',
+  },
+  EXPIRED: {
+    text: '已超时关闭',
+    badge: 'bg-slate-100 text-slate-600 border-slate-200',
+    dot: 'bg-slate-400',
+  },
+  REJECTED: {
+    text: '已驳回',
+    badge: 'bg-rose-50 text-rose-700 border-rose-200 font-medium',
+    dot: 'bg-rose-500',
+  },
 };
 
 const SETTLEMENT_LABEL: Record<string, string> = {
@@ -79,6 +107,20 @@ function buildPageNumbers(current: number, total: number): Array<number | 'ellip
   return pages;
 }
 
+function formatOrderTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hhmm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (sameDay) return `今天 ${hhmm}`;
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd} ${hhmm}`;
+}
+
 export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   adminState,
   onFetchOrdersPage,
@@ -102,12 +144,29 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   const [loadingPage, setLoadingPage] = useState(false);
 
   const [showAuditLogs, setShowAuditLogs] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [confirmClearDemo, setConfirmClearDemo] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = (ok: boolean, text: string) => {
+    setToast({ ok, text });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const awaitingOrders = orders.filter((o) => o.status === 'AWAITING_APPROVAL');
   const hasDemoOrders = orders.some((o) => o.isDemo);
+  const hasActiveFilters = statusFilter !== 'ALL' || channelFilter !== 'ALL' || Boolean(searchQuery.trim());
 
   // Debounce search input before hitting server pagination endpoint
   useEffect(() => {
@@ -140,6 +199,11 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
           if (res.page > res.totalPages && res.totalPages >= 1) {
             setCurrentPage(res.totalPages);
           }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          showToast(false, '加载分页订单失败，请点击刷新重试');
         }
       })
       .finally(() => {
@@ -189,15 +253,34 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   const rangeEnd = totalCount === 0 ? 0 : Math.min(totalCount, (safePage - 1) * pageSize + paginatedOrders.length);
   const pageNumbers = buildPageNumbers(safePage, totalPages);
 
-  const handleAction = async (orderId: string, fn: () => Promise<void>, successText: string) => {
-    setBusyId(orderId);
-    setNotice(null);
+  const handleCopy = (text: string, key: string, label: string) => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    setCopiedKey(key);
+    showToast(true, `已复制${label}`);
+    setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleAction = async (actionKey: string, fn: () => Promise<ActionResult>, successText: string) => {
+    setBusyKey(actionKey);
     try {
-      await fn();
+      const res = await fn();
+      if (res && typeof res === 'object' && 'ok' in res) {
+        if (!res.ok) {
+          showToast(false, res.msg || '操作失败，请稍后重试');
+          return;
+        }
+        setReloadTick((t) => t + 1);
+        showToast(true, res.msg || successText);
+        return;
+      }
       setReloadTick((t) => t + 1);
-      setNotice(successText);
+      showToast(true, successText);
+    } catch {
+      showToast(false, '网络请求失败，请稍后重试');
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   };
 
@@ -246,7 +329,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
         formatSafeCsvCell(CHANNEL_META[o.channel].shortName),
         formatSafeCsvCell(centsToYuan(o.actualAmountCents)),
         formatSafeCsvCell(o.remarkCode),
-        formatSafeCsvCell(STATUS_LABEL[o.status].text),
+        formatSafeCsvCell(STATUS_BADGE[o.status].text),
         formatSafeCsvCell(
           o.settlementMethod ? SETTLEMENT_LABEL[o.settlementMethod] || o.settlementMethod : ''
         ),
@@ -264,67 +347,153 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
       a.download = `dolopay-orders-${new Date().toISOString().slice(0, 10)}.csv`;
       a.click();
       URL.revokeObjectURL(url);
+      showToast(true, `已导出 ${exportSource.length} 条订单记录`);
+    } catch {
+      showToast(false, '导出 CSV 失败，请重试');
     } finally {
       setExportingCsv(false);
     }
   };
 
+  const resetFilters = () => {
+    setStatusFilter('ALL');
+    setChannelFilter('ALL');
+    setSearchQuery('');
+    setDebouncedQuery('');
+  };
+
   return (
     <div className="space-y-6">
-      {/* 4-Column KPI Strip */}
+      {/* Floating Toast */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-xs flex items-center gap-2.5 ${
+            toast.ok
+              ? 'bg-slate-900 text-white border-slate-800'
+              : 'bg-rose-600 text-white border-rose-700'
+          }`}
+        >
+          {toast.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <XCircle className="w-4 h-4 text-rose-200 shrink-0" />
+          )}
+          <span className="leading-snug">{toast.text}</span>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setToast(null)}
+            className="ml-1 text-white/70 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 4-Column Interactive KPI Strip */}
       <section aria-label="核心收款统计" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">已核销收款净额（0% 手续费）</div>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('PAID')}
+          className={`text-left bg-white border rounded-xl p-5 transition-all cursor-pointer shadow-xs hover:border-slate-300 ${
+            statusFilter === 'PAID' ? 'border-emerald-400 ring-1 ring-emerald-500/20' : 'border-slate-200'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <span>已核销收款净额（0% 费率）</span>
+            <Wallet className="w-4 h-4 text-emerald-600 shrink-0" />
+          </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
               ¥{centsToYuan(metrics.paidGmvCents)}
             </span>
-            <span className="text-xs font-mono tabular-nums text-emerald-700">
-              {metrics.paidCount} 笔入账
+            <span className="text-xs font-mono tabular-nums text-emerald-700 font-medium">
+              {metrics.paidCount} 笔
             </span>
           </div>
-          <div className="mt-2 text-xs text-slate-500">
+          <div className="mt-2 text-[11px] text-slate-500 truncate">
             支付宝 ¥{centsToYuan(metrics.channelStats.alipay.paidCents)} · 微信 ¥
             {centsToYuan(metrics.channelStats.wechat.paidCents)}
             {adminState.settings.plugins.unionpay
               ? ` · 云闪付 ¥${centsToYuan(metrics.channelStats.unionpay.paidCents)}`
               : ''}
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">待管理员核销审批</div>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('AWAITING_APPROVAL')}
+          className={`text-left bg-white border rounded-xl p-5 transition-all cursor-pointer shadow-xs hover:border-amber-300 ${
+            statusFilter === 'AWAITING_APPROVAL'
+              ? 'border-amber-400 ring-1 ring-amber-500/25'
+              : metrics.pendingApprovalCount > 0
+              ? 'border-amber-300/80'
+              : 'border-slate-200'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <span>待管理员核销审批</span>
+            {metrics.pendingApprovalCount > 0 ? (
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-slate-400 shrink-0" />
+            )}
+          </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-amber-700">
+            <span
+              className={`text-2xl font-bold font-mono tabular-nums ${
+                metrics.pendingApprovalCount > 0 ? 'text-amber-700' : 'text-slate-900'
+              }`}
+            >
               {metrics.pendingApprovalCount}
             </span>
             <span className="text-xs text-slate-500">笔已申报付款</span>
           </div>
-          <div className="mt-2 text-xs text-slate-500">
-            支持手机端邮件 / 飞书 / 钉钉 / 企业微信一键核销
+          <div className="mt-2 text-[11px] text-slate-500 truncate">
+            支持邮件 / 飞书 / 钉钉 / 企微手机一键核销
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">当前待扫码订单</div>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('PENDING_PAYMENT')}
+          className={`text-left bg-white border rounded-xl p-5 transition-all cursor-pointer shadow-xs hover:border-slate-300 ${
+            statusFilter === 'PENDING_PAYMENT' ? 'border-blue-400 ring-1 ring-blue-500/20' : 'border-slate-200'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <span>当前待扫码订单</span>
+            <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+          </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
               {metrics.pendingPaymentCount}
             </span>
             <span className="text-xs text-slate-500">笔待付款</span>
           </div>
-          <div className="mt-2 text-xs text-slate-500">
+          <div className="mt-2 text-[11px] text-slate-500">
             超时 {Math.round(adminState.settings.orderTtlSeconds / 60)} 分钟自动关闭
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500 flex items-center justify-between">
-            <span>累计订单 · 核销转化率</span>
-            {adminState.storageBackend && (
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                {adminState.storageBackend === 'sqlite' ? 'SQLite WAL' : 'JSON 持久化'}
+        <button
+          type="button"
+          onClick={() => setStatusFilter('ALL')}
+          className={`text-left bg-white border rounded-xl p-5 transition-all cursor-pointer shadow-xs hover:border-slate-300 ${
+            statusFilter === 'ALL' ? 'border-slate-400 ring-1 ring-slate-900/10' : 'border-slate-200'
+          }`}
+        >
+          <div className="text-xs text-slate-500 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <span>累计订单 · 转化率</span>
+            </span>
+            {adminState.storageBackend ? (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
+                {adminState.storageBackend === 'sqlite' ? 'SQLite WAL' : 'JSON'}
               </span>
+            ) : (
+              <TrendingUp className="w-4 h-4 text-slate-400 shrink-0" />
             )}
           </div>
           <div className="mt-2 flex items-baseline gap-2">
@@ -335,148 +504,190 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
               转化 {metrics.conversionRatePercent}%
             </span>
           </div>
-          <div className="mt-2 text-xs text-slate-500">已超时过期 {metrics.expiredCount} 笔</div>
-        </div>
+          <div className="mt-2 text-[11px] text-slate-500">已超时过期 {metrics.expiredCount} 笔</div>
+        </button>
       </section>
-
-      {notice && (
-        <div
-          role="status"
-          className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg"
-        >
-          {notice}
-        </div>
-      )}
 
       {/* Pending Approval Priority Queue */}
       {awaitingOrders.length > 0 && (
         <section
           aria-label="待核销审批队列"
-          className="bg-white border border-amber-300 rounded-xl p-5 space-y-3"
+          className="bg-white border border-amber-300 rounded-xl overflow-hidden shadow-xs"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-amber-100">
+          <div className="px-5 py-3.5 bg-amber-50/70 border-b border-amber-200/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
-              <h2 className="text-sm font-bold text-slate-900">
-                待审批收款队列（{awaitingOrders.length} 笔买家已申报付款）
-              </h2>
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  待审批收款队列（{awaitingOrders.length} 笔已申报付款）
+                </h2>
+              </div>
               <p className="text-xs text-slate-600 mt-0.5">
-                核对手机支付宝 / 微信实收金额与 6 位口令后直接放行，或点击「打开手机审批页」体验通知链接页面
+                核对手机实收金额与 6 位口令后直接放行，或点击「手机确认页」预览通知卡片页面
               </p>
             </div>
           </div>
 
-          <div className="divide-y divide-slate-100">
-            {awaitingOrders.map((order: AdminOrderRecord) => (
-              <div
-                key={order.id}
-                className="py-3.5 first:pt-1 last:pb-0 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 text-xs flex-wrap">
-                    <span className="font-mono font-bold text-slate-900">{order.id}</span>
-                    <span aria-hidden="true" className="text-slate-300">·</span>
-                    <span className="font-medium text-slate-800">
-                      {CHANNEL_META[order.channel].shortName}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-300">·</span>
-                    <span className="font-mono font-semibold text-blue-700">
-                      口令 {order.remarkCode}
-                    </span>
-                    <span aria-hidden="true" className="text-slate-300">·</span>
-                    <span className="text-slate-700">
-                      {order.payerNickName}
-                      {order.payerEmail ? ` (${order.payerEmail})` : ''}
-                    </span>
-                  </div>
-                  <div className="text-xs text-slate-500">
-                    {order.productTitle}
-                    {order.payerMessage ? ` · 留言：${order.payerMessage}` : ''}
-                  </div>
-                  {order.notificationLogs.length > 0 && (
-                    <div className="text-[11px] text-slate-500">
-                      审批推送：
-                      {order.notificationLogs
-                        .slice(0, 4)
-                        .map((l) => `${l.channelName}(${l.ok ? (l.skipped ? '待配置' : '已送达') : '失败'})`)
-                        .join(' · ')}
+          <div className="px-5 divide-y divide-slate-100">
+            {awaitingOrders.map((order: AdminOrderRecord) => {
+              const approving = busyKey === `approve:${order.id}`;
+              const rejecting = busyKey === `reject:${order.id}`;
+              const rowBusy = approving || rejecting;
+              return (
+                <div
+                  key={order.id}
+                  className="py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex items-center gap-2 text-xs flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(order.id, `q-id-${order.id}`, '订单号')}
+                        className="font-mono font-bold text-slate-900 hover:text-blue-600 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>{order.id}</span>
+                        {copiedKey === `q-id-${order.id}` ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-slate-400" />
+                        )}
+                      </button>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium text-[11px]">
+                        {CHANNEL_META[order.channel].shortName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(order.remarkCode, `q-code-${order.id}`, '付款口令')}
+                        className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 font-mono font-bold text-blue-700 hover:bg-blue-100 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>口令 {order.remarkCode}</span>
+                        {copiedKey === `q-code-${order.id}` ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-blue-500" />
+                        )}
+                      </button>
+                      <span className="text-slate-600">
+                        {order.payerNickName}
+                        {order.payerEmail ? ` (${order.payerEmail})` : ''}
+                      </span>
                     </div>
-                  )}
-                </div>
+                    <div className="text-xs text-slate-500">
+                      {order.productTitle}
+                      {order.payerMessage ? ` · 留言：${order.payerMessage}` : ''}
+                    </div>
+                    {order.notificationLogs.length > 0 && (
+                      <div className="text-[11px] text-slate-500">
+                        审批推送：
+                        {order.notificationLogs
+                          .slice(0, 4)
+                          .map((l) => `${l.channelName}(${l.ok ? (l.skipped ? '待配置' : '已送达') : '失败'})`)
+                          .join(' · ')}
+                      </div>
+                    )}
+                  </div>
 
-                <div className="flex items-center gap-3 shrink-0 flex-wrap">
-                  <div className="text-right mr-1">
-                    <div className="text-lg font-bold font-mono tabular-nums text-slate-900">
-                      ¥{centsToYuan(order.actualAmountCents)}
+                  <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+                    <div className="text-right mr-1.5">
+                      <div className="text-lg font-bold font-mono tabular-nums text-slate-900">
+                        ¥{centsToYuan(order.actualAmountCents)}
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenMobileApprovePreview(order.id, order.approvalToken)}
+                      className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      手机确认页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rowBusy}
+                      onClick={() =>
+                        void handleAction(
+                          `approve:${order.id}`,
+                          () => onApproveOrder(order.id),
+                          `订单 ${order.id} 已确认收款放行`
+                        )
+                      }
+                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      {approving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      )}
+                      {approving ? '放行中...' : '确认收款'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rowBusy}
+                      onClick={() =>
+                        void handleAction(
+                          `reject:${order.id}`,
+                          () => onRejectOrder(order.id),
+                          `已驳回订单 ${order.id}`
+                        )
+                      }
+                      className="px-3 py-2 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-600 border border-rose-200 text-xs font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      {rejecting ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5" />
+                      )}
+                      驳回
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenMobileApprovePreview(order.id, order.approvalToken)}
-                    className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    手机确认页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === order.id}
-                    onClick={() =>
-                      handleAction(
-                        order.id,
-                        () => onApproveOrder(order.id),
-                        `订单 ${order.id} 已确认收款放行`
-                      )
-                    }
-                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    确认收款
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === order.id}
-                    onClick={() =>
-                      handleAction(order.id, () => onRejectOrder(order.id), `已驳回订单 ${order.id}`)
-                    }
-                    className="px-3 py-2 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-600 border border-rose-200 text-xs font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                  >
-                    <XCircle className="w-3.5 h-3.5" />
-                    驳回
-                  </button>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
 
       {/* Full Order Ledger Table */}
-      <section aria-label="全部订单明细" className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <section aria-label="全部订单明细" className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-slate-100">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
             {(
               [
-                { id: 'ALL', label: '全部' },
-                { id: 'AWAITING_APPROVAL', label: '待核销' },
-                { id: 'PENDING_PAYMENT', label: '待支付' },
-                { id: 'PAID', label: '已入账' },
-                { id: 'EXPIRED', label: '已过期' },
-                { id: 'REJECTED', label: '已驳回' },
+                { id: 'ALL', label: '全部', count: metrics.totalOrdersCount },
+                { id: 'AWAITING_APPROVAL', label: '待核销', count: metrics.pendingApprovalCount },
+                { id: 'PENDING_PAYMENT', label: '待支付', count: metrics.pendingPaymentCount },
+                { id: 'PAID', label: '已入账', count: metrics.paidCount },
+                { id: 'EXPIRED', label: '已过期', count: metrics.expiredCount },
+                { id: 'REJECTED', label: '已驳回', count: undefined },
               ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setStatusFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  statusFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+            ).map((tab) => {
+              const active = statusFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setStatusFilter(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+                    active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {typeof tab.count === 'number' && tab.count > 0 && (
+                    <span
+                      className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full ${
+                        tab.id === 'AWAITING_APPROVAL'
+                          ? 'bg-amber-100 text-amber-800 font-semibold'
+                          : active
+                          ? 'bg-slate-100 text-slate-700'
+                          : 'bg-slate-200/70 text-slate-600'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -499,8 +710,18 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="搜订单号 / 口令 / 买家..."
-                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 w-48 focus:outline-none focus:border-blue-600"
+                className="pl-8 pr-7 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 w-48 focus:outline-none focus:border-blue-600"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清除搜索"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <button
@@ -508,8 +729,9 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
               onClick={async () => {
                 await onRefresh();
                 setReloadTick((t) => t + 1);
+                showToast(true, '订单数据已刷新');
               }}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingPage ? 'animate-spin' : ''}`} />
               刷新
@@ -519,7 +741,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
               type="button"
               disabled={exportingCsv}
               onClick={() => void handleExportCsv()}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               {exportingCsv ? '导出中...' : '导出 CSV'}
@@ -528,26 +750,50 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
             {hasDemoOrders && (
               <button
                 type="button"
-                onClick={() =>
-                  handleAction('demo', onClearDemoOrders, '已清空演示订单，准备正式收款')
-                }
-                className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                disabled={busyKey === 'demo'}
+                onClick={() => {
+                  if (!confirmClearDemo) {
+                    setConfirmClearDemo(true);
+                    setTimeout(() => setConfirmClearDemo(false), 3500);
+                    return;
+                  }
+                  setConfirmClearDemo(false);
+                  void handleAction('demo', onClearDemoOrders, '已清空演示订单，准备正式收款');
+                }}
+                className={`px-3 py-1.5 text-xs font-medium border rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                  confirmClearDemo
+                    ? 'bg-rose-600 text-white border-rose-600 hover:bg-rose-700'
+                    : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200'
+                }`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                清空演示订单
+                {busyKey === 'demo' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                {confirmClearDemo ? '再次点击确认清空' : '清空演示订单'}
               </button>
             )}
           </div>
         </div>
 
         {loadingPage && paginatedOrders.length === 0 ? (
-          <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
+          <div className="py-14 flex items-center justify-center gap-2 text-sm text-slate-500">
             <Loader2 className="w-4 h-4 animate-spin" />
             正在加载订单列表...
           </div>
         ) : totalCount === 0 ? (
-          <div className="py-12 text-center text-sm text-slate-500">
-            当前筛选条件下暂无订单记录
+          <div className="py-14 text-center space-y-2.5">
+            <div className="text-sm font-medium text-slate-600">当前筛选条件下暂无订单记录</div>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer transition-colors"
+              >
+                重置全部筛选条件
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -566,18 +812,59 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {paginatedOrders.map((order) => {
-                    const st = STATUS_LABEL[order.status];
+                    const st = STATUS_BADGE[order.status];
+                    const webhookTone =
+                      order.webhookStatus === 'DELIVERED'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : order.webhookStatus === 'FAILED'
+                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                        : order.webhookStatus === 'SKIPPED'
+                        ? 'bg-slate-100 text-slate-500 border-slate-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200';
+                    const webhookText =
+                      order.webhookStatus === 'DELIVERED'
+                        ? '已送达'
+                        : order.webhookStatus === 'FAILED'
+                        ? '投递失败'
+                        : order.webhookStatus === 'SKIPPED'
+                        ? '未配置'
+                        : '待触发';
+                    const approvingRow = busyKey === `row-approve:${order.id}`;
+                    const retryingRow = busyKey === `row-retry:${order.id}`;
+
                     return (
                       <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3 pr-4 align-top">
-                          <div className="font-mono font-semibold text-slate-900">{order.id}</div>
-                          <div className="font-mono text-slate-500 mt-0.5">
-                            口令 {order.remarkCode} ·{' '}
-                            {new Date(order.createdAt).toLocaleTimeString('zh-CN', { hour12: false })}
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(order.id, `id-${order.id}`, '订单号')}
+                            className="font-mono font-semibold text-slate-900 hover:text-blue-600 inline-flex items-center gap-1 cursor-pointer"
+                            title="点击复制订单号"
+                          >
+                            <span>{order.id}</span>
+                            {copiedKey === `id-${order.id}` ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3 text-slate-300" />
+                            )}
+                          </button>
+                          <div className="font-mono text-[11px] text-slate-500 mt-1 flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(order.remarkCode, `code-${order.id}`, '付款口令')}
+                              className="hover:text-blue-600 cursor-pointer"
+                              title="点击复制口令"
+                            >
+                              口令 {order.remarkCode}
+                            </button>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span>{formatOrderTime(order.createdAt)}</span>
                           </div>
                         </td>
                         <td className="py-3 pr-4 align-top max-w-[240px]">
-                          <div className="font-medium text-slate-900 truncate">{order.productTitle}</div>
+                          <div className="font-medium text-slate-900 truncate" title={order.productTitle}>
+                            {order.productTitle}
+                          </div>
                           <div className="text-slate-500 truncate mt-0.5">
                             {order.payerNickName}
                             {order.payerEmail ? ` · ${order.payerEmail}` : ''}
@@ -590,25 +877,24 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                           ¥{centsToYuan(order.actualAmountCents)}
                         </td>
                         <td className="py-3 pr-4 align-top whitespace-nowrap">
-                          <div className={st.tone}>{st.text}</div>
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border ${st.badge}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                            {st.text}
+                          </span>
                           {order.settlementMethod && (
-                            <div className="text-[11px] text-slate-500 mt-0.5">
+                            <div className="text-[11px] text-slate-500 mt-1">
                               {SETTLEMENT_LABEL[order.settlementMethod] || order.settlementMethod}
                             </div>
                           )}
                         </td>
                         <td className="py-3 pr-4 align-top max-w-[180px]">
-                          <div className="text-slate-700">
-                            {order.webhookStatus === 'DELIVERED'
-                              ? '已送达'
-                              : order.webhookStatus === 'FAILED'
-                              ? '投递失败'
-                              : order.webhookStatus === 'SKIPPED'
-                              ? '未配置回调'
-                              : '待触发'}
-                          </div>
+                          <span className={`inline-block px-1.5 py-0.5 rounded text-[11px] border ${webhookTone}`}>
+                            {webhookText}
+                          </span>
                           {order.webhookLastResponse && (
-                            <div className="text-[11px] text-slate-400 truncate mt-0.5" title={order.webhookLastResponse}>
+                            <div className="text-[11px] text-slate-400 truncate mt-1" title={order.webhookLastResponse}>
                               {order.webhookLastResponse}
                             </div>
                           )}
@@ -620,32 +906,34 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
                               order.status === 'EXPIRED') && (
                               <button
                                 type="button"
-                                disabled={busyId === order.id}
+                                disabled={approvingRow}
                                 onClick={() =>
-                                  handleAction(
-                                    order.id,
+                                  void handleAction(
+                                    `row-approve:${order.id}`,
                                     () => onApproveOrder(order.id),
                                     `订单 ${order.id} 已人工核销放行`
                                   )
                                 }
-                                className="text-emerald-700 font-medium hover:underline cursor-pointer"
+                                className="text-emerald-700 font-semibold hover:underline disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
                               >
+                                {approvingRow && <Loader2 className="w-3 h-3 animate-spin" />}
                                 {order.status === 'EXPIRED' ? '掉单补单' : '核销通过'}
                               </button>
                             )}
                             {order.status === 'PAID' && order.notifyUrl && (
                               <button
                                 type="button"
-                                disabled={busyId === order.id}
+                                disabled={retryingRow}
                                 onClick={() =>
-                                  handleAction(
-                                    order.id,
+                                  void handleAction(
+                                    `row-retry:${order.id}`,
                                     () => onRetryWebhook(order.id),
                                     `已向 ${order.notifyUrl} 重发回调`
                                   )
                                 }
-                                className="text-blue-600 font-medium hover:underline cursor-pointer"
+                                className="text-blue-600 font-medium hover:underline disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
                               >
+                                {retryingRow && <Loader2 className="w-3 h-3 animate-spin" />}
                                 重发回调
                               </button>
                             )}
@@ -738,7 +1026,7 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
       </section>
 
       {/* Collapsible Security Audit Log Panel */}
-      <section aria-label="安全审计日志" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <section aria-label="安全审计日志" className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
         <button
           type="button"
           onClick={() => setShowAuditLogs((v) => !v)}
