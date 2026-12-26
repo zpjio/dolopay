@@ -47,18 +47,20 @@ import {
 } from '../security';
 import { broadcastOrderStatus } from '../sseHub';
 
+const ADMIN_STATE_MAX_RECENT_ORDERS = 500;
+
 export function createAdminRoutes(ctx: GatewayContext): Router {
   const router = Router();
+
+  const resolveAuthMode = (): 'ENV_PASSWORD' | 'CLAIMED_HASH' | 'NEEDS_BOOTSTRAP' => {
+    if (process.env.DOLOPAY_ADMIN_PASSWORD?.trim()) return 'ENV_PASSWORD';
+    return ctx.adminPasswordHash ? 'CLAIMED_HASH' : 'NEEDS_BOOTSTRAP';
+  };
 
   // Admin Authentication Status
   router.get(['/api/v1/admin/auth-status', '/api/v1/admin/auth/status'], (req, res) => {
     const token = ctx.extractAdminToken(req);
-    const hasEnvPwd = Boolean(process.env.DOLOPAY_ADMIN_PASSWORD?.trim());
-    const mode = hasEnvPwd
-      ? 'ENV_PASSWORD'
-      : ctx.adminPasswordHash
-      ? 'CLAIMED_HASH'
-      : 'NEEDS_BOOTSTRAP';
+    const mode = resolveAuthMode();
     const authenticated =
       Boolean(ctx.adminPasswordHash) &&
       verifyAdminSessionToken(token, 'dolopay_admin', ctx.sessionSecret, Date.now());
@@ -105,6 +107,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       });
     }
     ctx.adminPasswordHash = hashAdminPassword(password);
+    ctx.markCoreDirty();
     ctx.recordTrustedAdminOriginFromRequest(req);
     ctx.appendAuditLog('INFO', 'ADMIN_BOOTSTRAPPED', clientIp, '完成首次管理后台密码初始化');
     void ctx.saveState();
@@ -168,6 +171,14 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
 
   // Admin Change Password (rotates sessionSecret to invalidate all old sessions)
   router.post('/api/v1/admin/change-password', ctx.requireAdminAuth, (req, res) => {
+    if (process.env.DOLOPAY_ADMIN_PASSWORD?.trim()) {
+      return res.status(400).json({
+        code: 400,
+        errorCode: 'ENV_PASSWORD_MANAGED',
+        msg: '当前管理员口令由环境变量 DOLOPAY_ADMIN_PASSWORD 托管，请直接修改 .env 或容器环境变量后重启服务',
+      });
+    }
+
     const nowMs = Date.now();
     const clientIp = ctx.extractClientIp(req);
     const currentPassword = String(req.body?.currentPassword || '');
@@ -182,20 +193,19 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
 
     ctx.adminPasswordHash = hashAdminPassword(newPassword);
     ctx.sessionSecret = generateSecureSecret('dpsess', 24);
+    ctx.markCoreDirty();
     ctx.appendAuditLog('INFO', 'ADMIN_PASSWORD_CHANGED', clientIp, '管理员已修改后台口令并吊销旧会话');
     void ctx.saveState();
 
     const freshToken = signAdminSessionToken('dolopay_admin', nowMs, nowMs + 12 * 3600_000, ctx.sessionSecret);
     return res.json({
       code: 0,
-      msg: process.env.DOLOPAY_ADMIN_PASSWORD?.trim()
-        ? '管理员口令已更新（提示：检测到环境变量 DOLOPAY_ADMIN_PASSWORD，重启后将以环境变量为准，请同步修改 .env）'
-        : '管理员口令已更新，所有旧会话已自动失效',
+      msg: '管理员口令已更新，所有旧会话已自动失效',
       data: { token: freshToken, expiresAt: nowMs + 12 * 3600_000 },
     });
   });
 
-  // Admin State Snapshot (secrets masked before sending to browser)
+  // Admin State Snapshot (secrets masked; orders bounded to all active + recent 500 to prevent payload bloat)
   router.get('/api/v1/admin/state', ctx.requireAdminAuth, (_req, res) => {
     const nowMs = Date.now();
     ctx.runMaintenanceSweep(nowMs);
@@ -209,22 +219,89 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
 
     const baseUrl = ctx.resolveTrustedPublicBaseUrl();
 
+    // Include recent 500 orders plus any older still-active pending/awaiting orders
+    const recentSlice = ctx.orders.slice(0, ADMIN_STATE_MAX_RECENT_ORDERS);
+    const seenIds = new Set(recentSlice.map((o) => o.id));
+    const olderActive = ctx.orders
+      .slice(ADMIN_STATE_MAX_RECENT_ORDERS)
+      .filter(
+        (o) =>
+          (o.status === 'PENDING_PAYMENT' || o.status === 'AWAITING_APPROVAL') && !seenIds.has(o.id)
+      );
+    const boundedOrders = [...recentSlice, ...olderActive];
+
     res.json({
       code: 0,
       data: {
         settings: sanitizeSettingsForAdmin(ctx.settings),
         detectedBaseUrl: baseUrl,
         storageBackend: ctx.store.backend,
+        authMode: resolveAuthMode(),
         pluginRegistry: OPTIONAL_PLUGIN_REGISTRY,
         lockedDisabledPlugins: resolvedPlugins.lockedDisabled,
         qrSlots: ctx.buildQrSlotsStatusForClient(),
         connectedApps: sanitizeConnectedAppsForAdmin(ctx.connectedApps),
-        orders: ctx.orders.map((o) => ({
+        orders: boundedOrders.map((o) => ({
           ...o,
           approvalUrl: ctx.buildOrderApprovalUrl(baseUrl, o),
         })),
+        totalOrdersCount: ctx.orders.length,
         metrics: calculateDashboardMetrics(ctx.orders, nowMs),
         securityAuditLogs: ctx.securityAuditLogs.slice(0, 60),
+      },
+    });
+  });
+
+  // Server-side Paginated & Filterable Admin Orders API
+  router.get('/api/v1/admin/orders', ctx.requireAdminAuth, (req, res) => {
+    const nowMs = Date.now();
+    ctx.runMaintenanceSweep(nowMs);
+
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const pageSize = Math.min(
+      200,
+      Math.max(1, Number.parseInt(String(req.query.pageSize || '50'), 10) || 50)
+    );
+    const statusFilter = String(req.query.status || '').trim().toUpperCase();
+    const channelFilter = String(req.query.channel || '').trim().toLowerCase();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    let filtered = ctx.orders;
+    if (statusFilter && statusFilter !== 'ALL') {
+      filtered = filtered.filter((o) => o.status === statusFilter);
+    }
+    if (channelFilter && channelFilter !== 'all') {
+      filtered = filtered.filter((o) => o.channel === channelFilter);
+    }
+    if (q) {
+      filtered = filtered.filter(
+        (o) =>
+          o.id.toLowerCase().includes(q) ||
+          o.outTradeNo.toLowerCase().includes(q) ||
+          o.remarkCode.toLowerCase().includes(q) ||
+          o.productTitle.toLowerCase().includes(q) ||
+          o.payerNickName.toLowerCase().includes(q) ||
+          o.payerEmail.toLowerCase().includes(q)
+      );
+    }
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const offset = (page - 1) * pageSize;
+    const baseUrl = ctx.resolveTrustedPublicBaseUrl();
+    const items = filtered.slice(offset, offset + pageSize).map((o) => ({
+      ...o,
+      approvalUrl: ctx.buildOrderApprovalUrl(baseUrl, o),
+    }));
+
+    return res.json({
+      code: 0,
+      data: {
+        items,
+        total,
+        page,
+        pageSize,
+        totalPages,
       },
     });
   });
@@ -359,6 +436,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       uploadedFileName: fileName,
       updatedAt: Date.now(),
     };
+    ctx.markCoreDirty();
     ctx.qrCache.invalidate(channel);
     void ctx.saveState();
 
@@ -390,6 +468,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       uploadedFileName: undefined,
       updatedAt: Date.now(),
     };
+    ctx.markCoreDirty();
     ctx.qrCache.invalidate(channel);
     void ctx.saveState();
 
@@ -419,6 +498,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
         paymentTip !== undefined ? String(paymentTip).trim().slice(0, 100) : current.paymentTip,
       updatedAt: Date.now(),
     };
+    ctx.markCoreDirty();
     ctx.qrCache.invalidate(channel);
     void ctx.saveState();
 
@@ -582,6 +662,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       plugins: resolvedPlugins.states,
     };
 
+    ctx.markCoreDirty();
     void ctx.saveState();
     return res.json({
       code: 0,
@@ -651,6 +732,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       createdAt: Date.now(),
     };
     ctx.connectedApps = [...ctx.connectedApps, newApp];
+    ctx.markCoreDirty();
     void ctx.saveState();
     // Plaintext appSecret returned ONCE upon creation for admin to copy
     return res.status(201).json({ code: 0, msg: '接入应用已创建（请妥善保存下方一次性展示的 AppSecret）', data: newApp });
@@ -691,6 +773,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       };
     });
     if (!found) return res.status(404).json({ code: 404, msg: '应用不存在' });
+    ctx.markCoreDirty();
     void ctx.saveState();
     return res.json({ code: 0, msg: '应用回调配置已更新' });
   });
@@ -703,6 +786,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
       return { ...a, appSecret: newSecret };
     });
     if (!newSecret) return res.status(404).json({ code: 404, msg: '应用不存在' });
+    ctx.markCoreDirty();
     void ctx.saveState();
     return res.json({
       code: 0,
