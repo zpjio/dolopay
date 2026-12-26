@@ -4,7 +4,7 @@
  */
 
 import crypto from 'crypto';
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import {
   buildMerchantWebhookEnvelope,
   centsToYuan,
@@ -14,13 +14,13 @@ import {
   type GatewaySettings,
   type NotificationDeliveryLog,
 } from '../core/dolopayEngine';
-import { CHANNEL_META } from '../core/seedData';
+import { CHANNEL_META } from '../shared/constants';
 import {
   assertSafeOutboundDns,
+  assertSafeSmtpDns,
   escapeHtml,
   escapeMarkdown,
   validateSafeOutboundUrl,
-  validateSafeSmtpHost,
 } from './security';
 
 export interface ApprovalNotificationContext {
@@ -36,6 +36,48 @@ interface ApprovalNotifierPlugin {
   isEnabled: (settings: GatewaySettings) => boolean;
   isConfigured: (settings: GatewaySettings) => boolean;
   send: (settings: GatewaySettings, ctx: ApprovalNotificationContext) => Promise<string>;
+}
+
+// Pooled Nodemailer transporter cache keyed by SMTP config digest
+let cachedTransporterKey = '';
+let cachedTransporter: Transporter | null = null;
+
+export function closeCachedEmailTransporter() {
+  if (cachedTransporter) {
+    try {
+      cachedTransporter.close();
+    } catch {
+      // ignore
+    }
+    cachedTransporter = null;
+    cachedTransporterKey = '';
+  }
+}
+
+function getOrCreateEmailTransporter(email: GatewaySettings['email']): Transporter {
+  const keyMaterial = `${email.host.trim()}|${Number(email.port) || 465}|${Boolean(email.secure)}|${email.user.trim()}|${email.pass.trim()}`;
+  const digest = crypto.createHash('sha256').update(keyMaterial, 'utf8').digest('hex');
+  if (cachedTransporter && cachedTransporterKey === digest) {
+    return cachedTransporter;
+  }
+  closeCachedEmailTransporter();
+  cachedTransporter = nodemailer.createTransport({
+    pool: true,
+    maxConnections: 3,
+    maxMessages: 100,
+    host: email.host.trim(),
+    port: Number(email.port) || 465,
+    secure: Boolean(email.secure),
+    auth: {
+      user: email.user.trim(),
+      pass: email.pass.trim(),
+    },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
+  });
+  cachedTransporterKey = digest;
+  return cachedTransporter;
 }
 
 async function fetchWithTimeout(
@@ -77,7 +119,7 @@ function buildDingTalkSignedUrl(webhookUrl: string, secret: string): string {
 
 /**
  * 统一审批通知插件注册表：
- * - 核心默认（Core）：邮件 SMTP、飞书机器人、钉钉机器人（支持单选或同时多渠道并发推送）
+ * - 核心默认（Core）：邮件 SMTP、飞书机器人、钉钉机器人、企业微信机器人（支持单选或同时多渠道并发推送）
  * - 可选扩展（Plugins）：Bark (iOS)、Telegram Bot（需在扩展中心开启）
  */
 const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
@@ -90,20 +132,9 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
       Boolean(s.email.host.trim() && s.email.user.trim() && s.email.pass.trim() && s.email.adminTo.trim()),
     send: async (settings, ctx) => {
       const { email } = settings;
-      const smtpHostCheck = validateSafeSmtpHost(email.host);
+      const smtpHostCheck = await assertSafeSmtpDns(email.host);
       if (!smtpHostCheck.ok) throw new Error(smtpHostCheck.error);
-      const transporter = nodemailer.createTransport({
-        host: email.host.trim(),
-        port: Number(email.port) || 465,
-        secure: Boolean(email.secure),
-        auth: {
-          user: email.user.trim(),
-          pass: email.pass.trim(),
-        },
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 10000,
-      });
+      const transporter = getOrCreateEmailTransporter(email);
 
       const amountYuan = centsToYuan(ctx.order.actualAmountCents);
       const chName = CHANNEL_META[ctx.order.channel].shortName;
@@ -321,6 +352,53 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
     },
   },
   {
+    id: 'wecom',
+    name: '企业微信机器人',
+    isCore: true,
+    isEnabled: (s) => Boolean(s.wecom?.enabled),
+    isConfigured: (s) => Boolean(s.wecom?.webhookUrl?.trim()),
+    send: async (settings, ctx) => {
+      const check = validateSafeOutboundUrl(settings.wecom.webhookUrl, ['qyapi.weixin.qq.com']);
+      if (!check.ok) throw new Error(check.error);
+      const dnsCheck = await assertSafeOutboundDns(check.url);
+      if (!dnsCheck.ok) throw new Error(dnsCheck.error);
+
+      const amountYuan = centsToYuan(ctx.order.actualAmountCents);
+      const chName = CHANNEL_META[ctx.order.channel].shortName;
+      const titlePrefix = ctx.isTest ? '【测试通知】' : '';
+
+      const content = [
+        `### ${titlePrefix}DoloPay 收款待核销提醒`,
+        `> 实付金额：<font color="warning">**¥${amountYuan}**</font>（${chName}）`,
+        `> 6位付款口令：<font color="info">**${ctx.order.remarkCode}**</font>`,
+        `> 商品项目：${escapeMarkdown(ctx.order.productTitle)}`,
+        `> 订单编号：${escapeMarkdown(ctx.order.id)}`,
+        `> 付款人：${escapeMarkdown(ctx.order.payerNickName)} (${escapeMarkdown(ctx.order.payerEmail || '未填')})`,
+        `> 留言：${escapeMarkdown(ctx.order.payerMessage || '无')}`,
+        '',
+        `[点击打开手机快捷审批页（核对后一键放行）](${ctx.approvalUrl})`,
+      ].join('\n');
+
+      const resp = await fetchWithTimeout(check.url.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msgtype: 'markdown',
+          markdown: { content },
+        }),
+      });
+      const bodyText = await resp.text();
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}: ${bodyText.slice(0, 160)}`);
+      }
+      const json = JSON.parse(bodyText);
+      if (json.errcode !== 0) {
+        throw new Error(`企业微信返回错误 (${json.errcode}): ${json.errmsg || bodyText}`);
+      }
+      return '企业微信群机器人审批卡片推送成功';
+    },
+  },
+  {
     id: 'bark',
     name: 'Bark iOS 扩展',
     isCore: false,
@@ -399,7 +477,7 @@ const NOTIFIER_PLUGINS: ApprovalNotifierPlugin[] = [
 ];
 
 /**
- * 并发向所有已启用且配置完整的审批通道派发通知（默认支持 邮件 + 飞书 + 钉钉 多渠道同时推送）
+ * 并发向所有已启用且配置完整的审批通道派发通知（默认支持 邮件 + 飞书 + 钉钉 + 企业微信 多渠道同时推送）
  */
 export async function dispatchApprovalNotifications(
   settings: GatewaySettings,
@@ -413,7 +491,7 @@ export async function dispatchApprovalNotifications(
         channelName: '审批通知',
         ok: true,
         skipped: true,
-        message: '当前未开启任何审批通道，请前往管理后台核销或开启邮件/飞书/钉钉通知',
+        message: '当前未开启任何审批通道，请前往管理后台核销或开启邮件/飞书/钉钉/企业微信通知',
         sentAt: Date.now(),
       },
     ];
@@ -523,19 +601,13 @@ export async function sendBuyerReceiptEmailIfConfigured(
   ) {
     return;
   }
-  const smtpHostCheck = validateSafeSmtpHost(email.host);
+  const smtpHostCheck = await assertSafeSmtpDns(email.host);
   if (!smtpHostCheck.ok) {
     console.warn('[DoloPay] Buyer receipt skipped due to unsafe SMTP host:', smtpHostCheck.error);
     return;
   }
   try {
-    const transporter = nodemailer.createTransport({
-      host: email.host.trim(),
-      port: Number(email.port) || 465,
-      secure: Boolean(email.secure),
-      auth: { user: email.user.trim(), pass: email.pass.trim() },
-      connectionTimeout: 8000,
-    });
+    const transporter = getOrCreateEmailTransporter(email);
     const amountYuan = centsToYuan(order.actualAmountCents);
     await transporter.sendMail({
       from: email.from.trim() || `"${settings.siteTitle}" <${email.user.trim()}>`,
