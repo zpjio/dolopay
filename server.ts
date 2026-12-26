@@ -1,6 +1,6 @@
 /**
  * @license
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 import 'dotenv/config';
@@ -12,6 +12,7 @@ import { createAdminRoutes } from './src/server/routes/adminRoutes';
 import { createMerchantRoutes } from './src/server/routes/merchantRoutes';
 import { createPluginRoutes } from './src/server/routes/pluginRoutes';
 import { createPublicRoutes } from './src/server/routes/publicRoutes';
+import { closeAllSseConnections } from './src/server/sseHub';
 
 async function startServer() {
   const ctx = new GatewayContext();
@@ -32,7 +33,7 @@ async function startServer() {
     if (isProd) {
       res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
       );
       if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
         res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -49,6 +50,11 @@ async function startServer() {
   app.use(createMerchantRoutes(ctx));
   app.use(createPluginRoutes(ctx));
   app.use(createAdminRoutes(ctx));
+
+  // Return clean JSON 404 for unknown API paths
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ code: 404, msg: 'API endpoint not found' });
+  });
 
   // Background maintenance timers (order expiration, persistent webhook retries, rate-limit GC)
   const sweepTimer = setInterval(() => {
@@ -77,7 +83,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath, { maxAge: '7d', index: false }));
-    app.get('*all', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
@@ -88,13 +94,19 @@ async function startServer() {
     );
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[DoloPay] Received ${signal}, flushing persisted state...`);
     clearInterval(sweepTimer);
     clearInterval(retryTimer);
     clearInterval(gcTimer);
+    closeAllSseConnections();
     closeCachedEmailTransporter();
     await ctx.store.flush();
+    const forceExit = setTimeout(() => process.exit(0), 5_000);
+    if (typeof forceExit.unref === 'function') forceExit.unref();
     server.close(() => process.exit(0));
   };
 
