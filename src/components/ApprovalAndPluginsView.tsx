@@ -52,6 +52,7 @@ interface ApprovalAndPluginsViewProps {
     currentPassword: string,
     newPassword: string
   ) => Promise<{ ok: boolean; msg: string }>;
+  onNavigateToQrSetup?: () => void;
 }
 
 type CoreChannelKey = 'email' | 'feishu' | 'dingtalk' | 'wecom';
@@ -70,11 +71,14 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   onUpdateApp,
   onRotateAppSecret,
   onChangePassword,
+  onNavigateToQrSetup,
 }) => {
   const [settings, setSettings] = useState<GatewaySettings>(adminState.settings);
   const [savingSection, setSavingSection] = useState<string | null>(null);
   const [togglingPluginId, setTogglingPluginId] = useState<OptionalPluginId | null>(null);
-  const [pluginFeedback, setPluginFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pluginFeedback, setPluginFeedback] = useState<{ ok: boolean; text: string; pluginId?: OptionalPluginId } | null>(null);
+  const [highlightedPluginPanel, setHighlightedPluginPanel] = useState<string | null>(null);
+  const pluginPanelRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Floating toast for immediate feedback regardless of scroll position
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
@@ -196,11 +200,20 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   };
 
   const handleTogglePlugin = async (pluginId: OptionalPluginId) => {
-    if (adminState.lockedDisabledPlugins.includes(pluginId) || togglingPluginId) return;
+    const lockedDisabled = adminState.lockedDisabledPlugins || [];
+    const lockedEnabled = adminState.lockedEnabledPlugins || [];
+    if (lockedDisabled.includes(pluginId) || togglingPluginId) return;
     const prevValue = Boolean(settings.plugins[pluginId]);
     const nextValue = !prevValue;
     const pluginMeta = adminState.pluginRegistry.find((p) => p.id === pluginId);
     const pluginName = pluginMeta?.name || pluginId;
+
+    if (!nextValue && lockedEnabled.includes(pluginId)) {
+      const lockedMsg = `「${pluginName}」已通过环境变量 DOLOPAY_ENABLED_PLUGINS 强制启用，无法在页面关闭`;
+      setPluginFeedback({ ok: false, text: lockedMsg, pluginId });
+      showToast(false, lockedMsg);
+      return;
+    }
 
     const nextPlugins = {
       ...settings.plugins,
@@ -221,7 +234,7 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
           plugins: { ...prev.plugins, [pluginId]: prevValue },
         }));
         const errText = `切换「${pluginName}」失败：${res.msg}`;
-        setPluginFeedback({ ok: false, text: errText });
+        setPluginFeedback({ ok: false, text: errText, pluginId });
         showToast(false, errText);
         return;
       }
@@ -232,10 +245,26 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
           msg = `已启用「${pluginName}」，请前往「收款码配置」上传云闪付二维码`;
         } else {
           msg = `已启用「${pluginName}」，下方已展开对应配置面板`;
+          const panelKey = pluginId === 'epay' || pluginId === 'stripe' ? 'epay_stripe' : pluginId;
+          setHighlightedPluginPanel(panelKey);
+          setTimeout(() => {
+            pluginPanelRefs.current[panelKey]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }, 80);
+          setTimeout(() => {
+            setHighlightedPluginPanel((curr) => (curr === panelKey ? null : curr));
+          }, 2600);
         }
       }
-      setPluginFeedback({ ok: true, text: msg });
+      setPluginFeedback({ ok: true, text: msg, pluginId });
       showToast(true, msg);
+    } catch {
+      setSettings((prev) => ({
+        ...prev,
+        plugins: { ...prev.plugins, [pluginId]: prevValue },
+      }));
+      const errText = `切换「${pluginName}」失败：网络异常或服务不可达`;
+      setPluginFeedback({ ok: false, text: errText, pluginId });
+      showToast(false, errText);
     } finally {
       setTogglingPluginId(null);
     }
@@ -1259,11 +1288,22 @@ Content-Type: application/json
                     : 'bg-rose-50 border-rose-200 text-rose-700'
                 }`}
               >
-                <span>{pluginFeedback.text}</span>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span>{pluginFeedback.text}</span>
+                  {pluginFeedback.ok && pluginFeedback.pluginId === 'unionpay' && settings.plugins.unionpay && onNavigateToQrSetup && (
+                    <button
+                      type="button"
+                      onClick={onNavigateToQrSetup}
+                      className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      前往收款码配置 →
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => setPluginFeedback(null)}
-                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                  className="text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1273,7 +1313,8 @@ Content-Type: application/json
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               {adminState.pluginRegistry.map((plugin) => {
                 const isEnabled = Boolean(settings.plugins[plugin.id]);
-                const isLocked = adminState.lockedDisabledPlugins.includes(plugin.id);
+                const isLockedDisabled = (adminState.lockedDisabledPlugins || []).includes(plugin.id);
+                const isLockedEnabled = (adminState.lockedEnabledPlugins || []).includes(plugin.id);
                 const isToggling = togglingPluginId === plugin.id;
                 return (
                   <div
@@ -1283,11 +1324,16 @@ Content-Type: application/json
                     }`}
                   >
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 flex-wrap">
                         <span>{plugin.name}</span>
-                        {isLocked && (
+                        {isLockedDisabled && (
                           <span className="text-[11px] font-normal text-slate-400">
                             (环境变量已屏蔽)
+                          </span>
+                        )}
+                        {isLockedEnabled && !isLockedDisabled && (
+                          <span className="text-[11px] font-normal text-blue-600">
+                            (环境变量已启用)
                           </span>
                         )}
                       </div>
@@ -1295,7 +1341,7 @@ Content-Type: application/json
                     </div>
                     <button
                       type="button"
-                      disabled={isLocked || togglingPluginId !== null}
+                      disabled={isLockedDisabled || togglingPluginId !== null}
                       onClick={() => void handleTogglePlugin(plugin.id)}
                       className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
                         isEnabled
@@ -1313,7 +1359,7 @@ Content-Type: application/json
 
             {/* Expanded Configuration Panels for Enabled Optional Plugins */}
             {settings.plugins.bark && (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div ref={(el) => { pluginPanelRefs.current.bark = el; }} className={`bg-white border rounded-xl p-5 space-y-3 transition-all ${highlightedPluginPanel === 'bark' ? 'border-blue-400 ring-2 ring-blue-500/25' : 'border-slate-200'}`}>
                 <h3 className="text-sm font-bold text-slate-900">扩展配置：Bark iOS 实时强提醒</h3>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div className="md:col-span-2">
@@ -1358,7 +1404,7 @@ Content-Type: application/json
             )}
 
             {settings.plugins.telegram && (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div ref={(el) => { pluginPanelRefs.current.telegram = el; }} className={`bg-white border rounded-xl p-5 space-y-3 transition-all ${highlightedPluginPanel === 'telegram' ? 'border-blue-400 ring-2 ring-blue-500/25' : 'border-slate-200'}`}>
                 <h3 className="text-sm font-bold text-slate-900">扩展配置：Telegram Bot 审批通知</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
@@ -1416,7 +1462,7 @@ Content-Type: application/json
             )}
 
             {(settings.plugins.epay || settings.plugins.stripe) && (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div ref={(el) => { pluginPanelRefs.current.epay_stripe = el; }} className={`bg-white border rounded-xl p-5 space-y-4 transition-all ${highlightedPluginPanel === 'epay_stripe' ? 'border-blue-400 ring-2 ring-blue-500/25' : 'border-slate-200'}`}>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
                     扩展配置：多协议应用接入（
@@ -1526,7 +1572,7 @@ Content-Type: application/json
             )}
 
             {settings.plugins.androidListener && (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div ref={(el) => { pluginPanelRefs.current.androidListener = el; }} className={`bg-white border rounded-xl p-5 space-y-4 transition-all ${highlightedPluginPanel === 'androidListener' ? 'border-blue-400 ring-2 ring-blue-500/25' : 'border-slate-200'}`}>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">扩展配置：安卓通知栏监听 Webhook</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
@@ -1592,7 +1638,7 @@ Content-Type: application/json
             )}
 
             {settings.plugins.centFloat && (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div ref={(el) => { pluginPanelRefs.current.centFloat = el; }} className={`bg-white border rounded-xl p-5 space-y-3 transition-all ${highlightedPluginPanel === 'centFloat' ? 'border-blue-400 ring-2 ring-blue-500/25' : 'border-slate-200'}`}>
                 <h3 className="text-sm font-bold text-slate-900">扩展配置：并发分位金额浮动锁 (±0.01)</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
                   <div>
