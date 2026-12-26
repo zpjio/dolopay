@@ -50,7 +50,10 @@ export const CashierView: React.FC<CashierViewProps> = ({
   const [notifyFeedback, setNotifyFeedback] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const isDirectOrderMode = Boolean(initialOrderId);
   const [activeOrder, setActiveOrder] = useState<PublicOrderStatus | null>(null);
+  const [loadingOrder, setLoadingOrder] = useState(Boolean(initialOrderId));
+  const [orderLoadError, setOrderLoadError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [liveMode, setLiveMode] = useState<'sse' | 'poll'>('sse');
 
@@ -63,17 +66,35 @@ export const CashierView: React.FC<CashierViewProps> = ({
 
   // Load direct order from URL query (?orderId=...)
   useEffect(() => {
-    if (!initialOrderId) return;
+    if (!initialOrderId) {
+      setLoadingOrder(false);
+      setOrderLoadError(null);
+      return;
+    }
     let cancelled = false;
+    setLoadingOrder(true);
+    setOrderLoadError(null);
     fetch(`/api/v1/orders/${encodeURIComponent(initialOrderId)}/status`)
-      .then((r) => r.json())
-      .then((res) => {
-        if (!cancelled && res.code === 0 && res.data) {
+      .then(async (r) => {
+        const res = await r.json().catch(() => null);
+        if (cancelled) return;
+        if (r.ok && res?.code === 0 && res.data) {
           setActiveOrder(res.data);
           setChannel(res.data.channel);
+        } else {
+          setActiveOrder(null);
+          setOrderLoadError(res?.msg || '未找到该收款订单，可能已失效或订单号不正确');
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setActiveOrder(null);
+          setOrderLoadError('无法连接服务端获取订单信息，请稍后刷新重试');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingOrder(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -242,34 +263,37 @@ export const CashierView: React.FC<CashierViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Intro Context Strip */}
-      <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-3 pb-2 border-b border-slate-200">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">
-            {config?.siteTitle || 'DoloPay 个人收银台'}
-          </h1>
-          <p className="text-sm text-slate-600 mt-1">
-            个人收款码直连 0% 手续费 · 付款时备注 6 位口令，站长通过
-            {config?.enabledNotifiers.length ? ` ${config.enabledNotifiers.join(' / ')} ` : ' 后台 '}
-            收到提醒后一键核销
-          </p>
+      {/* Intro Context Strip (Standalone Cashier Mode Only) */}
+      {!isDirectOrderMode && (
+        <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-3 pb-2 border-b border-slate-200">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight text-slate-900">
+              {config?.siteTitle || 'DoloPay 个人收银台'}
+            </h1>
+            <p className="text-sm text-slate-600 mt-1">
+              个人收款码直连 0% 手续费 · 付款时备注 6 位口令，站长通过
+              {config?.enabledNotifiers.length ? ` ${config.enabledNotifiers.join(' / ')} ` : ' 后台 '}
+              收到提醒后一键核销
+            </p>
+          </div>
+          <div className="text-xs text-slate-500 flex items-center gap-2 whitespace-nowrap shrink-0">
+            <span>当前对账模式</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-medium text-slate-800">
+              {config?.centFloatEnabled ? '分位浮动防冲突 (±0.01)' : '原价 + 6位付款口令'}
+            </span>
+          </div>
         </div>
-        <div className="text-xs text-slate-500 flex items-center gap-2 whitespace-nowrap shrink-0">
-          <span>当前对账模式</span>
-          <span aria-hidden="true">·</span>
-          <span className="font-medium text-slate-800">
-            {config?.centFloatEnabled ? '分位浮动防冲突 (±0.01)' : '原价 + 6位付款口令'}
-          </span>
-        </div>
-      </div>
+      )}
 
-      {/* Main Balanced 2-Column Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left 5 Cols: Order Form */}
-        <section
-          aria-label="创建收款订单"
-          className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5"
-        >
+      {/* Main Layout: Centered Single Column for Direct Order (?orderId=...), 2-Column Split for Standalone */}
+      <div className={isDirectOrderMode ? 'max-w-2xl mx-auto w-full' : 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'}>
+        {/* Left 5 Cols: Order Form (Standalone Mode Only) */}
+        {!isDirectOrderMode && (
+          <section
+            aria-label="创建收款订单"
+            className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5"
+          >
           <div>
             <h2 className="text-base font-semibold text-slate-900">填写付款信息</h2>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -407,13 +431,34 @@ export const CashierView: React.FC<CashierViewProps> = ({
             </button>
           </form>
         </section>
+        )}
 
-        {/* Right 7 Cols: Active Payment QR Desk */}
+        {/* Active Payment QR Desk */}
         <section
           aria-label="扫码付款台"
-          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6"
+          className={`${isDirectOrderMode ? '' : 'lg:col-span-7 '}bg-white border border-slate-200 rounded-xl p-6`}
         >
-          {!activeOrder ? (
+          {loadingOrder ? (
+            <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-sm text-slate-500">
+              <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
+              <span>正在加载订单信息...</span>
+            </div>
+          ) : isDirectOrderMode && !activeOrder ? (
+            <div className="py-12 flex flex-col items-center text-center space-y-4 max-w-md mx-auto">
+              <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
+                <XCircle className="w-7 h-7" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-lg font-bold text-slate-900">无法加载收款订单</h2>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  {orderLoadError || '未找到该收款订单，请返回原页面重新发起支付。'}
+                </p>
+              </div>
+              {initialOrderId && (
+                <div className="text-xs font-mono text-slate-400">订单号 {initialOrderId}</div>
+              )}
+            </div>
+          ) : !activeOrder ? (
             <div className="py-12 flex flex-col items-center text-center max-w-md mx-auto space-y-4">
               {activeQrSlot?.hasImage && activeQrSlot.imageUrl ? (
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
@@ -482,16 +527,18 @@ export const CashierView: React.FC<CashierViewProps> = ({
                     返回商户页面
                   </a>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveOrder(null);
-                    setNotifyFeedback(null);
-                  }}
-                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
-                >
-                  发起新收款
-                </button>
+                {!isDirectOrderMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveOrder(null);
+                      setNotifyFeedback(null);
+                    }}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    发起新收款
+                  </button>
+                )}
               </div>
             </div>
           ) : activeOrder.status === 'REJECTED' || activeOrder.status === 'EXPIRED' ? (
@@ -510,16 +557,30 @@ export const CashierView: React.FC<CashierViewProps> = ({
                 </p>
               </div>
               <div className="text-xs font-mono text-slate-500">订单号 {activeOrder.orderId}</div>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveOrder(null);
-                  setNotifyFeedback(null);
-                }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
-              >
-                重新创建收款单
-              </button>
+              {isDirectOrderMode ? (
+                activeOrder.returnUrl && /^https?:\/\//i.test(activeOrder.returnUrl) ? (
+                  <a
+                    href={activeOrder.returnUrl}
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                  >
+                    返回商户页面
+                  </a>
+                ) : (
+                  <p className="text-xs text-slate-400">请返回原商户页面重新发起支付</p>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveOrder(null);
+                    setNotifyFeedback(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  重新创建收款单
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-5">
@@ -573,13 +634,15 @@ export const CashierView: React.FC<CashierViewProps> = ({
                         请在管理后台「收款码配置」上传原图，或放入{' '}
                         <span className="font-mono">{CHANNEL_META[activeOrder.channel].staticFileHint}</span>
                       </p>
-                      <button
-                        type="button"
-                        onClick={onNavigateToQrSetup}
-                        className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
-                      >
-                        立即配置收款码
-                      </button>
+                      {!isDirectOrderMode && (
+                        <button
+                          type="button"
+                          onClick={onNavigateToQrSetup}
+                          className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                        >
+                          立即配置收款码
+                        </button>
+                      )}
                     </div>
                   )}
                   <p className="text-xs text-slate-500 mt-2 text-center">
@@ -640,6 +703,11 @@ export const CashierView: React.FC<CashierViewProps> = ({
                   </div>
 
                   {/* Action Area */}
+                  {formError && isDirectOrderMode && (
+                    <div role="alert" className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-lg">
+                      {formError}
+                    </div>
+                  )}
                   {activeOrder.status === 'PENDING_PAYMENT' ? (
                     <div className="space-y-2">
                       <button
@@ -655,13 +723,15 @@ export const CashierView: React.FC<CashierViewProps> = ({
                         )}
                         我已支付
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveOrder(null)}
-                        className="w-full py-2 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
-                      >
-                        取消并返回修改金额
-                      </button>
+                      {!isDirectOrderMode && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveOrder(null)}
+                          className="w-full py-2 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          取消并返回修改金额
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
