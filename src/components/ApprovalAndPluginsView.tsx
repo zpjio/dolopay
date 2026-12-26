@@ -3,17 +3,24 @@
  * SPDX-License-Identifier: MIT
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   Copy,
   KeyRound,
   Loader2,
   Plus,
+  Puzzle,
   RefreshCw,
   Save,
   Send,
   ShieldAlert,
+  X,
+  XCircle,
 } from 'lucide-react';
 import { isMaskedSecret, MASKED_SECRET_SENTINEL, maskSensitiveSecret } from '../shared/format';
 import type {
@@ -47,6 +54,8 @@ interface ApprovalAndPluginsViewProps {
   ) => Promise<{ ok: boolean; msg: string }>;
 }
 
+type CoreChannelKey = 'email' | 'feishu' | 'dingtalk' | 'wecom';
+
 const MASKED_PLACEHOLDER = '已安全保存（留空保持不变，输入新值将覆盖）';
 
 function secretInputValue(val: string): string {
@@ -63,8 +72,41 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   onChangePassword,
 }) => {
   const [settings, setSettings] = useState<GatewaySettings>(adminState.settings);
-  const [savingAll, setSavingAll] = useState(false);
-  const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingSection, setSavingSection] = useState<string | null>(null);
+  const [togglingPluginId, setTogglingPluginId] = useState<OptionalPluginId | null>(null);
+  const [pluginFeedback, setPluginFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Floating toast for immediate feedback regardless of scroll position
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = (ok: boolean, text: string) => {
+    setToast({ ok, text });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+    }, 4000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Accordion states for 4 core approval channels (auto-expand enabled channels by default)
+  const [expandedChannels, setExpandedChannels] = useState<Record<CoreChannelKey, boolean>>(() => ({
+    email: Boolean(adminState.settings.email.enabled),
+    feishu: Boolean(adminState.settings.feishu.enabled),
+    dingtalk: Boolean(adminState.settings.dingtalk.enabled),
+    wecom: Boolean(adminState.settings.wecom?.enabled),
+  }));
+
+  // Collapsible secondary sections (collapsed by default to reduce clutter)
+  const [showApiSnippet, setShowApiSnippet] = useState(false);
+  const [showPluginsCenter, setShowPluginsCenter] = useState(false);
+  const [showPasswordSection, setShowPasswordSection] = useState(false);
+
   const [testingChannel, setTestingChannel] = useState<ApprovalNotifierId | null>(null);
   const [testResults, setTestResults] = useState<
     Partial<Record<ApprovalNotifierId, { ok: boolean; text: string }>>
@@ -79,7 +121,7 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
   const primaryApp = adminState.connectedApps[0];
   const [primaryNotifyUrl, setPrimaryNotifyUrl] = useState(primaryApp?.notifyUrl || '');
   const [primaryReturnUrl, setPrimaryReturnUrl] = useState(primaryApp?.returnUrl || '');
-  const [appFeedback, setAppFeedback] = useState<string | null>(null);
+  const [appFeedback, setAppFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Admin password change state
   const [currentPwd, setCurrentPwd] = useState('');
@@ -108,16 +150,22 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const handleSave = async (customSettings?: GatewaySettings) => {
-    const payload = customSettings || settings;
-    setSavingAll(true);
-    setSaveFeedback(null);
+  const toggleChannelAccordion = (key: CoreChannelKey) => {
+    setExpandedChannels((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const handleSavePatch = async (
+    sectionKey: string,
+    patch: Partial<GatewaySettings>,
+    successMsg?: string
+  ) => {
+    setSavingSection(sectionKey);
     try {
-      const res = await onSaveSettings(payload);
-      setSaveFeedback({ ok: res.ok, text: res.msg });
-      return res.ok;
+      const res = await onSaveSettings(patch);
+      showToast(res.ok, res.ok ? successMsg || res.msg || '配置已保存' : res.msg || '保存失败');
+      return res;
     } finally {
-      setSavingAll(false);
+      setSavingSection(null);
     }
   };
 
@@ -125,26 +173,72 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     setTestingChannel(channel);
     setTestResults((prev) => ({ ...prev, [channel]: undefined }));
     try {
-      const savedOk = await handleSave();
-      if (!savedOk) return;
+      let patch: Partial<GatewaySettings> = {};
+      if (channel === 'email') patch = { email: settings.email };
+      else if (channel === 'feishu') patch = { feishu: settings.feishu };
+      else if (channel === 'dingtalk') patch = { dingtalk: settings.dingtalk };
+      else if (channel === 'wecom') patch = { wecom: settings.wecom };
+      else if (channel === 'bark') patch = { bark: settings.bark };
+      else if (channel === 'telegram') patch = { telegram: settings.telegram };
+
+      const saved = await onSaveSettings(patch);
+      if (!saved.ok) {
+        setTestResults((prev) => ({ ...prev, [channel]: { ok: false, text: saved.msg } }));
+        showToast(false, saved.msg);
+        return;
+      }
       const res = await onTestNotifier(channel);
       setTestResults((prev) => ({ ...prev, [channel]: { ok: res.ok, text: res.msg } }));
+      showToast(res.ok, res.msg);
     } finally {
       setTestingChannel(null);
     }
   };
 
   const handleTogglePlugin = async (pluginId: OptionalPluginId) => {
-    if (adminState.lockedDisabledPlugins.includes(pluginId)) return;
-    const nextSettings: GatewaySettings = {
-      ...settings,
-      plugins: {
-        ...settings.plugins,
-        [pluginId]: !settings.plugins[pluginId],
-      },
+    if (adminState.lockedDisabledPlugins.includes(pluginId) || togglingPluginId) return;
+    const prevValue = Boolean(settings.plugins[pluginId]);
+    const nextValue = !prevValue;
+    const pluginMeta = adminState.pluginRegistry.find((p) => p.id === pluginId);
+    const pluginName = pluginMeta?.name || pluginId;
+
+    const nextPlugins = {
+      ...settings.plugins,
+      [pluginId]: nextValue,
     };
-    setSettings(nextSettings);
-    await handleSave(nextSettings);
+
+    // Optimistic update with rollback on failure
+    setSettings((prev) => ({ ...prev, plugins: nextPlugins }));
+    setTogglingPluginId(pluginId);
+    setPluginFeedback(null);
+
+    try {
+      // Send only { plugins } so unrelated fields in other sections cannot block toggling
+      const res = await onSaveSettings({ plugins: nextPlugins });
+      if (!res.ok) {
+        setSettings((prev) => ({
+          ...prev,
+          plugins: { ...prev.plugins, [pluginId]: prevValue },
+        }));
+        const errText = `切换「${pluginName}」失败：${res.msg}`;
+        setPluginFeedback({ ok: false, text: errText });
+        showToast(false, errText);
+        return;
+      }
+
+      let msg = nextValue ? `已启用「${pluginName}」` : `已关闭「${pluginName}」`;
+      if (nextValue) {
+        if (pluginId === 'unionpay') {
+          msg = `已启用「${pluginName}」，请前往「收款码配置」上传云闪付二维码`;
+        } else {
+          msg = `已启用「${pluginName}」，下方已展开对应配置面板`;
+        }
+      }
+      setPluginFeedback({ ok: true, text: msg });
+      showToast(true, msg);
+    } finally {
+      setTogglingPluginId(null);
+    }
   };
 
   const handlePasswordChangeSubmit = async (e: React.FormEvent) => {
@@ -162,6 +256,7 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     try {
       const res = await onChangePassword(currentPwd, newPwd);
       setPwdFeedback({ ok: res.ok, text: res.msg });
+      showToast(res.ok, res.msg);
       if (res.ok) {
         setCurrentPwd('');
         setNewPwd('');
@@ -179,61 +274,83 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
     settings.dingtalk.enabled,
     settings.wecom?.enabled,
   ].filter(Boolean).length;
+  const enabledPluginsCount = adminState.pluginRegistry.filter((p) => Boolean(settings.plugins[p.id])).length;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Floating Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-xs flex items-center gap-2.5 ${
+            toast.ok
+              ? 'bg-slate-900 text-white border-slate-800'
+              : 'bg-rose-600 text-white border-rose-700'
+          }`}
+        >
+          {toast.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <XCircle className="w-4 h-4 text-rose-200 shrink-0" />
+          )}
+          <span className="leading-snug">{toast.text}</span>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setToast(null)}
+            className="ml-1 text-white/70 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* =================================================================== */}
-      {/* SECTION 1: Core Default Approval Channels (Email / Feishu / DingTalk / WeCom) */}
+      {/* SECTION 1: Basic Site & Public URL */}
       {/* =================================================================== */}
-      <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 pb-3 border-b border-slate-200">
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
           <div>
-            <h1 className="text-lg font-bold text-slate-900">
-              默认核心审批通道（邮件 / 飞书 / 钉钉 / 企业微信）
-            </h1>
-            <p className="text-xs text-slate-600 mt-1">
-              默认开启零风险的轻量审批方案：可单选也可同时勾选多个通道并发推送，点击通知里的签名链接即可在手机端一键核销（当前已开启 {activeCoreNotifiersCount} 个默认通道）
+            <h1 className="text-base font-bold text-slate-900">基础站点与公网地址</h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              用于展示收银台标题，以及生成推送通知里的手机端一键审批链接
             </p>
           </div>
           <button
             type="button"
-            disabled={savingAll}
-            onClick={() => void handleSave()}
-            className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            disabled={savingSection === 'base'}
+            onClick={() =>
+              void handleSavePatch(
+                'base',
+                { siteTitle: settings.siteTitle, publicBaseUrl: settings.publicBaseUrl },
+                '基础站点配置已保存'
+              )
+            }
+            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {savingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            保存全部配置
+            {savingSection === 'base' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Save className="w-3.5 h-3.5" />
+            )}
+            保存基础配置
           </button>
         </div>
 
-        {saveFeedback && (
-          <div
-            role="status"
-            className={`p-3 rounded-lg text-xs border ${
-              saveFeedback.ok
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-700'
-            }`}
-          >
-            {saveFeedback.text}
-          </div>
-        )}
-
-        {/* Base Site & Public URL Bar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">收银台站点标题</label>
             <input
               type="text"
               value={settings.siteTitle}
               onChange={(e) => setSettings({ ...settings, siteTitle: e.target.value })}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900"
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
             />
           </div>
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="text-xs font-medium text-slate-700">
-                公网访问地址 PUBLIC_BASE_URL（用于生成通知里的手机审批链接）
+                公网访问地址 (PUBLIC_BASE_URL)
               </label>
               <button
                 type="button"
@@ -248,469 +365,659 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
               value={settings.publicBaseUrl}
               onChange={(e) => setSettings({ ...settings, publicBaseUrl: e.target.value })}
               placeholder={`留空自动使用 ${adminState.detectedBaseUrl}`}
-              className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900"
+              className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
             />
           </div>
         </div>
+      </section>
 
-        {/* 4 Core Default Approval Cards (2x2 Grid) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
-          {/* Card A: Email SMTP */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">1. 邮件审批（SMTP）</h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  最轻量零依赖，支持 QQ / 163 / Gmail / Resend
+      {/* =================================================================== */}
+      {/* SECTION 2: Core Default Approval Channels (4-Channel Accordion) */}
+      {/* =================================================================== */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-bold text-slate-900">审批通知通道</h2>
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                已启用 {activeCoreNotifiersCount} / 4
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              可单选或多选并发推送，买家申报付款后手机端点击通知卡片即可一键核销
+            </p>
+          </div>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {/* Channel 1: Email SMTP */}
+          <div>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleChannelAccordion('email')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleChannelAccordion('email');
+                }
+              }}
+              className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">邮件审批（SMTP）</span>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                      settings.email.enabled
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {settings.email.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 truncate">
+                  {settings.email.host
+                    ? `${settings.email.host}:${settings.email.port} · ${settings.email.adminTo || settings.email.user || '待填收件箱'}`
+                    : '最轻量零依赖，支持 QQ / 163 / Gmail / Resend'}
                 </p>
               </div>
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={settings.email.enabled}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      email: { ...settings.email, enabled: e.target.checked },
-                    })
-                  }
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                启用
-              </label>
-            </div>
-
-            {/* One-Click SMTP Presets */}
-            <div className="space-y-1.5">
-              <span className="text-[11px] text-slate-500">一键填入常用邮箱服务器：</span>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {SMTP_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() =>
+              <div className="flex items-center gap-3 shrink-0">
+                <label
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.email.enabled}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
                       setSettings({
                         ...settings,
-                        email: {
-                          ...settings.email,
-                          enabled: true,
-                          host: p.host,
-                          port: p.port,
-                          secure: p.secure,
-                          user: p.id === 'resend' ? 'resend' : settings.email.user,
-                        },
+                        email: { ...settings.email, enabled },
+                      });
+                      if (enabled) setExpandedChannels((p) => ({ ...p, email: true }));
+                    }}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  启用
+                </label>
+                {expandedChannels.email ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
+              </div>
+            </div>
+
+            {expandedChannels.email && (
+              <div className="px-5 pb-5 pt-2 bg-slate-50/50 border-t border-slate-100 space-y-4">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-slate-500">一键填入常用邮箱服务器：</span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {SMTP_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          setSettings({
+                            ...settings,
+                            email: {
+                              ...settings.email,
+                              enabled: true,
+                              host: p.host,
+                              port: p.port,
+                              secure: p.secure,
+                              user: p.id === 'resend' ? 'resend' : settings.email.user,
+                            },
+                          })
+                        }
+                        className="px-2 py-1 text-[11px] font-medium bg-white hover:bg-slate-100 border border-slate-200 rounded text-slate-700 cursor-pointer"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">SMTP 主机</label>
+                    <input
+                      type="text"
+                      value={settings.email.host}
+                      onChange={(e) =>
+                        setSettings({ ...settings, email: { ...settings.email, host: e.target.value } })
+                      }
+                      placeholder="smtp.qq.com"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">端口</label>
+                    <input
+                      type="number"
+                      value={settings.email.port}
+                      onChange={(e) => {
+                        const port = Number(e.target.value) || 465;
+                        setSettings({
+                          ...settings,
+                          email: { ...settings.email, port, secure: port === 465 },
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">发件邮箱账号 (SMTP_USER)</label>
+                    <input
+                      type="text"
+                      value={settings.email.user}
+                      onChange={(e) =>
+                        setSettings({ ...settings, email: { ...settings.email, user: e.target.value } })
+                      }
+                      placeholder="yourname@qq.com"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">SMTP 授权码 / 密码</label>
+                    <input
+                      type="password"
+                      value={secretInputValue(settings.email.pass)}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          email: {
+                            ...settings.email,
+                            pass:
+                              e.target.value === '' && isMaskedSecret(adminState.settings.email.pass)
+                                ? MASKED_SECRET_SENTINEL
+                                : e.target.value,
+                          },
+                        })
+                      }
+                      placeholder={isMaskedSecret(settings.email.pass) ? MASKED_PLACEHOLDER : '填入邮箱 16 位授权码'}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">接收审批的站长邮箱 (ADMIN_EMAIL)</label>
+                    <input
+                      type="email"
+                      value={settings.email.adminTo}
+                      onChange={(e) =>
+                        setSettings({ ...settings, email: { ...settings.email, adminTo: e.target.value } })
+                      }
+                      placeholder="可与发件邮箱相同"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.email.sendBuyerReceipt}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        email: { ...settings.email, sendBuyerReceipt: e.target.checked },
                       })
                     }
-                    className="px-2 py-1 text-[11px] font-medium bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded text-slate-700 cursor-pointer"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">SMTP 主机</label>
-                  <input
-                    type="text"
-                    value={settings.email.host}
-                    onChange={(e) =>
-                      setSettings({ ...settings, email: { ...settings.email, host: e.target.value } })
-                    }
-                    placeholder="smtp.qq.com"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                    className="rounded border-slate-300 text-blue-600"
                   />
+                  核销后同时给买家发确认回执邮件
+                </label>
+
+                {testResults.email && (
+                  <div
+                    className={`p-2.5 rounded-lg text-[11px] border ${
+                      testResults.email.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {testResults.email.text}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={savingSection === 'email'}
+                    onClick={() => void handleSavePatch('email', { email: settings.email }, '邮件审批配置已保存')}
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingSection === 'email' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    保存邮件配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingChannel !== null}
+                    onClick={() => void handleSaveAndTest('email')}
+                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {testingChannel === 'email' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    保存并发送测试邮件
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">端口</label>
+              </div>
+            )}
+          </div>
+
+          {/* Channel 2: Feishu Bot */}
+          <div>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleChannelAccordion('feishu')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleChannelAccordion('feishu');
+                }
+              }}
+              className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">飞书群机器人审批</span>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                      settings.feishu.enabled
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {settings.feishu.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 truncate">
+                  {settings.feishu.webhookUrl
+                    ? '已配置 Webhook，推送交互审批卡片'
+                    : '推送交互审批卡片，手机点按直达确认页'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <label
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+                >
                   <input
-                    type="number"
-                    value={settings.email.port}
+                    type="checkbox"
+                    checked={settings.feishu.enabled}
                     onChange={(e) => {
-                      const port = Number(e.target.value) || 465;
+                      const enabled = e.target.checked;
                       setSettings({
                         ...settings,
-                        email: { ...settings.email, port, secure: port === 465 },
+                        feishu: { ...settings.feishu, enabled },
                       });
+                      if (enabled) setExpandedChannels((p) => ({ ...p, feishu: true }));
                     }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                    className="rounded border-slate-300 text-blue-600"
                   />
+                  启用
+                </label>
+                {expandedChannels.feishu ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
+              </div>
+            </div>
+
+            {expandedChannels.feishu && (
+              <div className="px-5 pb-5 pt-2 bg-slate-50/50 border-t border-slate-100 space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      飞书 Webhook 地址 (FEISHU_WEBHOOK_URL)
+                    </label>
+                    <input
+                      type="url"
+                      value={settings.feishu.webhookUrl}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          feishu: { ...settings.feishu, webhookUrl: e.target.value },
+                        })
+                      }
+                      placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      签名校验密钥（可选，开启飞书签名校验时填写）
+                    </label>
+                    <input
+                      type="password"
+                      value={secretInputValue(settings.feishu.secret)}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          feishu: {
+                            ...settings.feishu,
+                            secret:
+                              e.target.value === '' && isMaskedSecret(adminState.settings.feishu.secret)
+                                ? MASKED_SECRET_SENTINEL
+                                : e.target.value,
+                          },
+                        })
+                      }
+                      placeholder={isMaskedSecret(settings.feishu.secret) ? MASKED_PLACEHOLDER : '未开启签名校验请留空'}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-slate-500">
+                  获取步骤：飞书建个人群 → 群设置 → 群机器人 → 添加「自定义机器人」→ 复制 Webhook（可选开启「签名校验」）。
+                </p>
+
+                {testResults.feishu && (
+                  <div
+                    className={`p-2.5 rounded-lg text-[11px] border ${
+                      testResults.feishu.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {testResults.feishu.text}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={savingSection === 'feishu'}
+                    onClick={() => void handleSavePatch('feishu', { feishu: settings.feishu }, '飞书机器人配置已保存')}
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingSection === 'feishu' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    保存飞书配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingChannel !== null}
+                    onClick={() => void handleSaveAndTest('feishu')}
+                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {testingChannel === 'feishu' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    保存并发送测试卡片
+                  </button>
                 </div>
               </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">发件邮箱账号 (SMTP_USER)</label>
-                <input
-                  type="text"
-                  value={settings.email.user}
-                  onChange={(e) =>
-                    setSettings({ ...settings, email: { ...settings.email, user: e.target.value } })
-                  }
-                  placeholder="yourname@qq.com"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">SMTP 授权码 / 密码 (SMTP_PASS)</label>
-                <input
-                  type="password"
-                  value={secretInputValue(settings.email.pass)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      email: {
-                        ...settings.email,
-                        pass: e.target.value === '' && isMaskedSecret(adminState.settings.email.pass)
-                          ? MASKED_SECRET_SENTINEL
-                          : e.target.value,
-                      },
-                    })
-                  }
-                  placeholder={isMaskedSecret(settings.email.pass) ? MASKED_PLACEHOLDER : '填入邮箱 16 位授权码'}
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">接收审批的站长邮箱 (ADMIN_EMAIL)</label>
-                <input
-                  type="email"
-                  value={settings.email.adminTo}
-                  onChange={(e) =>
-                    setSettings({ ...settings, email: { ...settings.email, adminTo: e.target.value } })
-                  }
-                  placeholder="可与发件邮箱相同"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={settings.email.sendBuyerReceipt}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      email: { ...settings.email, sendBuyerReceipt: e.target.checked },
-                    })
-                  }
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                核销后同时给买家发确认回执邮件
-              </label>
-            </div>
-
-            {testResults.email && (
-              <div
-                className={`p-2.5 rounded-lg text-[11px] border ${
-                  testResults.email.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-rose-50 border-rose-200 text-rose-700'
-                }`}
-              >
-                {testResults.email.text}
-              </div>
             )}
-
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('email')}
-              className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {testingChannel === 'email' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
-              )}
-              保存并发送测试邮件
-            </button>
           </div>
 
-          {/* Card B: Feishu Bot */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">2. 飞书群机器人审批</h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  推送交互审批卡片，手机点按直达确认页
+          {/* Channel 3: DingTalk Bot */}
+          <div>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleChannelAccordion('dingtalk')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleChannelAccordion('dingtalk');
+                }
+              }}
+              className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">钉钉群机器人审批</span>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                      settings.dingtalk.enabled
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {settings.dingtalk.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 truncate">
+                  {settings.dingtalk.webhookUrl
+                    ? '已配置 Webhook，推送 ActionCard 审批卡片'
+                    : '推送 ActionCard 审批卡片，支持加签安全校验'}
                 </p>
               </div>
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={settings.feishu.enabled}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      feishu: { ...settings.feishu, enabled: e.target.checked },
-                    })
-                  }
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                启用
-              </label>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  飞书 Webhook 地址 (FEISHU_WEBHOOK_URL)
+              <div className="flex items-center gap-3 shrink-0">
+                <label
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.dingtalk.enabled}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setSettings({
+                        ...settings,
+                        dingtalk: { ...settings.dingtalk, enabled },
+                      });
+                      if (enabled) setExpandedChannels((p) => ({ ...p, dingtalk: true }));
+                    }}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  启用
                 </label>
-                <input
-                  type="url"
-                  value={settings.feishu.webhookUrl}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      feishu: { ...settings.feishu, webhookUrl: e.target.value },
-                    })
-                  }
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  签名校验密钥（可选，开启飞书签名校验时填写）
-                </label>
-                <input
-                  type="password"
-                  value={secretInputValue(settings.feishu.secret)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      feishu: {
-                        ...settings.feishu,
-                        secret: e.target.value === '' && isMaskedSecret(adminState.settings.feishu.secret)
-                          ? MASKED_SECRET_SENTINEL
-                          : e.target.value,
-                      },
-                    })
-                  }
-                  placeholder={isMaskedSecret(settings.feishu.secret) ? MASKED_PLACEHOLDER : '未开启签名校验请留空'}
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 leading-relaxed space-y-1">
-                <div className="font-semibold text-slate-800">30 秒获取步骤：</div>
-                <div>1. 在飞书建一个只有自己的个人群（或团队收款群）；</div>
-                <div>2. 群设置 → 群机器人 → 添加「自定义机器人」；</div>
-                <div>3. 复制 Webhook 地址（可选勾选「签名校验」）粘贴到上方即可。</div>
+                {expandedChannels.dingtalk ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
               </div>
             </div>
 
-            {testResults.feishu && (
-              <div
-                className={`p-2.5 rounded-lg text-[11px] border ${
-                  testResults.feishu.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-rose-50 border-rose-200 text-rose-700'
-                }`}
-              >
-                {testResults.feishu.text}
+            {expandedChannels.dingtalk && (
+              <div className="px-5 pb-5 pt-2 bg-slate-50/50 border-t border-slate-100 space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      钉钉 Webhook 地址 (DINGTALK_WEBHOOK_URL)
+                    </label>
+                    <input
+                      type="url"
+                      value={settings.dingtalk.webhookUrl}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          dingtalk: { ...settings.dingtalk, webhookUrl: e.target.value },
+                        })
+                      }
+                      placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      加签密钥 SEC...（推荐在钉钉安全设置勾选「加签」）
+                    </label>
+                    <input
+                      type="password"
+                      value={secretInputValue(settings.dingtalk.secret)}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          dingtalk: {
+                            ...settings.dingtalk,
+                            secret:
+                              e.target.value === '' && isMaskedSecret(adminState.settings.dingtalk.secret)
+                                ? MASKED_SECRET_SENTINEL
+                                : e.target.value,
+                          },
+                        })
+                      }
+                      placeholder={isMaskedSecret(settings.dingtalk.secret) ? MASKED_PLACEHOLDER : 'SECxxxxxxxxxxxxxxxx'}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-slate-500">
+                  获取步骤：钉钉群设置 → 智能群助手 → 添加「自定义机器人」→ 安全设置勾选「加签」（或设关键词为 DoloPay）。
+                </p>
+
+                {testResults.dingtalk && (
+                  <div
+                    className={`p-2.5 rounded-lg text-[11px] border ${
+                      testResults.dingtalk.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {testResults.dingtalk.text}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={savingSection === 'dingtalk'}
+                    onClick={() => void handleSavePatch('dingtalk', { dingtalk: settings.dingtalk }, '钉钉机器人配置已保存')}
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingSection === 'dingtalk' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    保存钉钉配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingChannel !== null}
+                    onClick={() => void handleSaveAndTest('dingtalk')}
+                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {testingChannel === 'dingtalk' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    保存并发送测试卡片
+                  </button>
+                </div>
               </div>
             )}
-
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('feishu')}
-              className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {testingChannel === 'feishu' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
-              )}
-              保存并发送测试卡片
-            </button>
           </div>
 
-          {/* Card C: DingTalk Bot */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">3. 钉钉群机器人审批</h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  推送 ActionCard 审批卡片，支持加签安全校验
+          {/* Channel 4: WeCom Bot */}
+          <div>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleChannelAccordion('wecom')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleChannelAccordion('wecom');
+                }
+              }}
+              className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">企业微信群机器人审批</span>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                      settings.wecom?.enabled
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {settings.wecom?.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 truncate">
+                  {settings.wecom?.webhookUrl
+                    ? '已配置 Webhook，支持微信内直接接收提醒'
+                    : '微信原生推送，手机端零切换直接核销'}
                 </p>
               </div>
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={settings.dingtalk.enabled}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      dingtalk: { ...settings.dingtalk, enabled: e.target.checked },
-                    })
-                  }
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                启用
-              </label>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  钉钉 Webhook 地址 (DINGTALK_WEBHOOK_URL)
+              <div className="flex items-center gap-3 shrink-0">
+                <label
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.wecom?.enabled)}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setSettings({
+                        ...settings,
+                        wecom: { ...(settings.wecom || { webhookUrl: '' }), enabled },
+                      });
+                      if (enabled) setExpandedChannels((p) => ({ ...p, wecom: true }));
+                    }}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  启用
                 </label>
-                <input
-                  type="url"
-                  value={settings.dingtalk.webhookUrl}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      dingtalk: { ...settings.dingtalk, webhookUrl: e.target.value },
-                    })
-                  }
-                  placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  加签密钥 SEC...（推荐在钉钉安全设置勾选「加签」）
-                </label>
-                <input
-                  type="password"
-                  value={secretInputValue(settings.dingtalk.secret)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      dingtalk: {
-                        ...settings.dingtalk,
-                        secret: e.target.value === '' && isMaskedSecret(adminState.settings.dingtalk.secret)
-                          ? MASKED_SECRET_SENTINEL
-                          : e.target.value,
-                      },
-                    })
-                  }
-                  placeholder={isMaskedSecret(settings.dingtalk.secret) ? MASKED_PLACEHOLDER : 'SECxxxxxxxxxxxxxxxx'}
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 leading-relaxed space-y-1">
-                <div className="font-semibold text-slate-800">30 秒获取步骤：</div>
-                <div>1. 钉钉群设置 → 智能群助手 → 添加「自定义机器人」；</div>
-                <div>2. 安全设置勾选「加签」（或设关键词为 DoloPay）；</div>
-                <div>3. 复制 Webhook 与 SEC 密钥粘贴到上方并测试即可。</div>
+                {expandedChannels.wecom ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
               </div>
             </div>
 
-            {testResults.dingtalk && (
-              <div
-                className={`p-2.5 rounded-lg text-[11px] border ${
-                  testResults.dingtalk.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-rose-50 border-rose-200 text-rose-700'
-                }`}
-              >
-                {testResults.dingtalk.text}
-              </div>
-            )}
+            {expandedChannels.wecom && (
+              <div className="px-5 pb-5 pt-2 bg-slate-50/50 border-t border-slate-100 space-y-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    企业微信 Webhook 地址 (WECOM_WEBHOOK_URL)
+                  </label>
+                  <input
+                    type="url"
+                    value={settings.wecom?.webhookUrl || ''}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        wecom: { ...(settings.wecom || { enabled: false }), webhookUrl: e.target.value },
+                      })
+                    }
+                    placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
 
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('dingtalk')}
-              className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {testingChannel === 'dingtalk' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
-              )}
-              保存并发送测试卡片
-            </button>
-          </div>
-
-          {/* Card D: WeCom Bot */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">4. 企业微信群机器人审批</h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  微信原生推送，手机端零切换直接核销
+                <p className="text-[11px] text-slate-500">
+                  获取步骤：企业微信建收款群（可在微信内接收提醒）→ 群设置 → 群机器人 → 添加机器人 → 复制 Webhook 地址。
                 </p>
-              </div>
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={Boolean(settings.wecom?.enabled)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      wecom: { ...(settings.wecom || { webhookUrl: '' }), enabled: e.target.checked },
-                    })
-                  }
-                  className="rounded border-slate-300 text-blue-600"
-                />
-                启用
-              </label>
-            </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  企业微信 Webhook 地址 (WECOM_WEBHOOK_URL)
-                </label>
-                <input
-                  type="url"
-                  value={settings.wecom?.webhookUrl || ''}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      wecom: { ...(settings.wecom || { enabled: false }), webhookUrl: e.target.value },
-                    })
-                  }
-                  placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
+                {testResults.wecom && (
+                  <div
+                    className={`p-2.5 rounded-lg text-[11px] border ${
+                      testResults.wecom.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {testResults.wecom.text}
+                  </div>
+                )}
 
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 leading-relaxed space-y-1">
-                <div className="font-semibold text-slate-800">30 秒获取步骤：</div>
-                <div>1. 在企业微信建一个个人收款群（可同步在微信内接收提醒）；</div>
-                <div>2. 群设置 → 群机器人 → 添加机器人 → 复制 Webhook 地址；</div>
-                <div>3. 粘贴到上方并点击下方测试即可收到 Markdown 审批通知。</div>
-              </div>
-            </div>
-
-            {testResults.wecom && (
-              <div
-                className={`p-2.5 rounded-lg text-[11px] border ${
-                  testResults.wecom.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-rose-50 border-rose-200 text-rose-700'
-                }`}
-              >
-                {testResults.wecom.text}
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={savingSection === 'wecom'}
+                    onClick={() => void handleSavePatch('wecom', { wecom: settings.wecom }, '企业微信机器人配置已保存')}
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingSection === 'wecom' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    保存企微配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingChannel !== null}
+                    onClick={() => void handleSaveAndTest('wecom')}
+                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {testingChannel === 'wecom' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    保存并发送测试消息
+                  </button>
+                </div>
               </div>
             )}
-
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('wecom')}
-              className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {testingChannel === 'wecom' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
-              )}
-              保存并发送测试消息
-            </button>
           </div>
         </div>
       </section>
@@ -746,109 +1053,128 @@ export const ApprovalAndPluginsView: React.FC<ApprovalAndPluginsViewProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* SECTION 2: Core REST Open API Integration */}
+      {/* SECTION 3: Core REST Open API Integration */}
       {/* =================================================================== */}
       {primaryApp && (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-100">
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
             <div>
               <h2 className="text-base font-bold text-slate-900">自有网站 REST API 接入（核心内置）</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                只需 1 个下单接口 + 1 个签名回调即可把 DoloPay 嵌入您的个人网站或独立 SaaS（后台列表仅显示密钥掩码，点击重置可生成并一次性复制新密钥）
+                1 个下单接口 + 1 个签名回调即可接入个人网站或独立 SaaS（密钥仅展示掩码，重置后可一次性复制）
               </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowApiSnippet((v) => !v)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              {showApiSnippet ? '收起请求示例' : '查看下单示例'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="text-slate-500">AppID</div>
+              <div className="font-mono font-semibold text-slate-900 mt-1 flex items-center justify-between gap-2">
+                <span className="truncate">{primaryApp.appId}</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(primaryApp.appId, 'appid')}
+                  className="text-blue-600 cursor-pointer shrink-0 inline-flex items-center gap-1"
+                >
+                  {copiedKey === 'appid' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === 'appid' ? '已复制' : '复制'}</span>
+                </button>
+              </div>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="text-slate-500">AppSecret (HMAC-SHA256)</div>
+              <div className="font-mono font-semibold text-slate-900 mt-1 flex items-center justify-between gap-2">
+                <span className="truncate">{maskSensitiveSecret(primaryApp.appSecret)}</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await onRotateAppSecret(primaryApp.id);
+                    setAppFeedback({ ok: res.ok, text: res.msg });
+                    showToast(res.ok, res.msg);
+                    if (res.ok && res.appSecret) {
+                      setOneTimeSecret({
+                        label: `${primaryApp.name} (${primaryApp.appId}) 新 AppSecret`,
+                        value: res.appSecret,
+                      });
+                    }
+                  }}
+                  className="text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  title="重置并一次性查看新密钥"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>重置密钥</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-6 space-y-3">
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">AppID</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-1 flex items-center justify-between gap-2">
-                    <span className="truncate">{primaryApp.appId}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(primaryApp.appId, 'appid')}
-                      className="text-blue-600 cursor-pointer shrink-0"
-                    >
-                      {copiedKey === 'appid' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">AppSecret (HMAC-SHA256)</div>
-                  <div className="font-mono font-semibold text-slate-900 mt-1 flex items-center justify-between gap-2">
-                    <span className="truncate">{maskSensitiveSecret(primaryApp.appSecret)}</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await onRotateAppSecret(primaryApp.id);
-                        setAppFeedback(res.msg);
-                        if (res.ok && res.appSecret) {
-                          setOneTimeSecret({
-                            label: `${primaryApp.name} (${primaryApp.appId}) 新 AppSecret`,
-                            value: res.appSecret,
-                          });
-                        }
-                      }}
-                      className="text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                      title="重置并一次性查看新密钥"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>重置</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  核销后异步回调地址 notifyUrl（留空则仅作纯收银台不发回调）
-                </label>
-                <input
-                  type="url"
-                  value={primaryNotifyUrl}
-                  onChange={(e) => setPrimaryNotifyUrl(e.target.value)}
-                  placeholder="https://api.yoursite.com/webhooks/dolopay"
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  支付成功后买家跳转地址 returnUrl（选填）
-                </label>
-                <input
-                  type="url"
-                  value={primaryReturnUrl}
-                  onChange={(e) => setPrimaryReturnUrl(e.target.value)}
-                  placeholder="https://yoursite.com/order/success"
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              {appFeedback && (
-                <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
-                  {appFeedback}
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await onUpdateApp(primaryApp.id, {
-                    notifyUrl: primaryNotifyUrl,
-                    returnUrl: primaryReturnUrl,
-                  });
-                  setAppFeedback(res.msg);
-                }}
-                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                保存回调配置
-              </button>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                核销后异步回调地址 notifyUrl（选填）
+              </label>
+              <input
+                type="url"
+                value={primaryNotifyUrl}
+                onChange={(e) => setPrimaryNotifyUrl(e.target.value)}
+                placeholder="https://api.yoursite.com/webhooks/dolopay"
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                支付成功后买家跳转地址 returnUrl（选填）
+              </label>
+              <input
+                type="url"
+                value={primaryReturnUrl}
+                onChange={(e) => setPrimaryReturnUrl(e.target.value)}
+                placeholder="https://yoursite.com/order/success"
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+          </div>
 
-            <div className="lg:col-span-6 space-y-2">
+          {appFeedback && (
+            <div
+              className={`text-xs rounded-lg p-2.5 border ${
+                appFeedback.ok
+                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                  : 'text-rose-700 bg-rose-50 border-rose-200'
+              }`}
+            >
+              {appFeedback.text}
+            </div>
+          )}
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await onUpdateApp(primaryApp.id, {
+                  notifyUrl: primaryNotifyUrl,
+                  returnUrl: primaryReturnUrl,
+                });
+                setAppFeedback({ ok: res.ok, text: res.msg });
+                showToast(res.ok, res.msg);
+              }}
+              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              保存回调配置
+            </button>
+          </div>
+
+          {showApiSnippet && (
+            <div className="pt-3 border-t border-slate-100 space-y-2">
               <div className="flex items-center justify-between text-xs text-slate-600">
                 <span className="font-medium text-slate-800">极简下单请求示例 (POST /api/v1/orders/create)</span>
                 <button
@@ -881,322 +1207,377 @@ Content-Type: application/json
 // 响应返回 cashierUrl，将买家跳转至该收银台即可`}
               </pre>
             </div>
-          </div>
+          )}
         </section>
       )}
 
       {/* =================================================================== */}
-      {/* SECTION 3: Modular Optional Plugins Center (Toggleable & Prunable) */}
+      {/* SECTION 4: Modular Optional Plugins Center (Collapsed by Default) */}
       {/* =================================================================== */}
-      <section className="space-y-4">
-        <div className="pb-3 border-b border-slate-200">
-          <h2 className="text-lg font-bold text-slate-900">
-            模块化扩展中心（Plugins · 按需启用 / 可轻松剪除）
-          </h2>
-          <p className="text-xs text-slate-600 mt-1">
-            以下进阶能力默认关闭，不占用主界面视觉空间；开启后立即展开对应配置，也可通过环境变量{' '}
-            <span className="font-mono text-slate-900">DOLOPAY_DISABLED_PLUGINS</span> 在部署时完全屏蔽
-          </p>
-        </div>
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowPluginsCenter((v) => !v)}
+          className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50/70 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Puzzle className="w-4 h-4 text-slate-600 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-bold text-slate-900">
+                  模块化扩展中心（Plugins · 按需启用）
+                </h2>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                  已启用 {enabledPluginsCount} / {adminState.pluginRegistry.length}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5 truncate">
+                进阶能力默认折叠收起（Bark / Telegram / 易支付 / Stripe / 云闪付 / 安卓监听 / 分位浮动锁）
+              </p>
+            </div>
+          </div>
+          {showPluginsCenter ? (
+            <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+          )}
+        </button>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {adminState.pluginRegistry.map((plugin) => {
-            const isEnabled = Boolean(settings.plugins[plugin.id]);
-            const isLocked = adminState.lockedDisabledPlugins.includes(plugin.id);
-            return (
+        {showPluginsCenter && (
+          <div className="px-5 pb-5 pt-4 border-t border-slate-100 space-y-4 bg-slate-50/40">
+            <p className="text-xs text-slate-500">
+              开启后立即生效并展开对应配置，也可通过环境变量{' '}
+              <span className="font-mono text-slate-800">DOLOPAY_DISABLED_PLUGINS</span> 在部署时完全屏蔽。
+            </p>
+
+            {pluginFeedback && (
               <div
-                key={plugin.id}
-                className={`bg-white border rounded-xl p-4 flex items-start justify-between gap-4 transition-colors ${
-                  isEnabled ? 'border-blue-300' : 'border-slate-200'
+                role="status"
+                className={`p-3 rounded-lg text-xs border flex items-center justify-between gap-2 ${
+                  pluginFeedback.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
                 }`}
               >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                    <span>{plugin.name}</span>
-                    {isLocked && (
-                      <span className="text-[11px] font-normal text-slate-400">
-                        (环境变量已屏蔽)
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-500 leading-relaxed">{plugin.description}</p>
-                </div>
+                <span>{pluginFeedback.text}</span>
                 <button
                   type="button"
-                  disabled={isLocked}
-                  onClick={() => void handleTogglePlugin(plugin.id)}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-                    isEnabled
-                      ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
+                  onClick={() => setPluginFeedback(null)}
+                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
                 >
-                  {isEnabled ? '已启用' : '启用插件'}
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-            );
-          })}
-        </div>
-
-        {/* Expanded Configuration Panels for Enabled Optional Plugins */}
-        {settings.plugins.bark && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">扩展配置：Bark iOS 实时强提醒</h3>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-slate-700 mb-1">Bark 推送地址 (BARK_PUSH_URL)</label>
-                <input
-                  type="url"
-                  value={settings.bark.pushUrl}
-                  onChange={(e) =>
-                    setSettings({ ...settings, bark: { ...settings.bark, pushUrl: e.target.value } })
-                  }
-                  placeholder="https://api.day.app/你的DeviceKey/"
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">通知分组名</label>
-                <input
-                  type="text"
-                  value={settings.bark.group}
-                  onChange={(e) =>
-                    setSettings({ ...settings, bark: { ...settings.bark, group: e.target.value } })
-                  }
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-              </div>
-            </div>
-            {testResults.bark && (
-              <div className={`text-xs p-2.5 rounded-lg border ${testResults.bark.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700'}`}>
-                {testResults.bark.text}
-              </div>
             )}
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('bark')}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              保存并发送 Bark 测试推送
-            </button>
-          </div>
-        )}
 
-        {settings.plugins.telegram && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">扩展配置：Telegram Bot 审批通知</h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Bot Token (TELEGRAM_BOT_TOKEN)</label>
-                <input
-                  type="password"
-                  value={secretInputValue(settings.telegram.botToken)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      telegram: {
-                        ...settings.telegram,
-                        botToken:
-                          e.target.value === '' && isMaskedSecret(adminState.settings.telegram.botToken)
-                            ? MASKED_SECRET_SENTINEL
-                            : e.target.value,
-                      },
-                    })
-                  }
-                  placeholder={isMaskedSecret(settings.telegram.botToken) ? MASKED_PLACEHOLDER : '123456789:AAH...'}
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Chat ID (TELEGRAM_CHAT_ID)</label>
-                <input
-                  type="text"
-                  value={settings.telegram.chatId}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      telegram: { ...settings.telegram, chatId: e.target.value },
-                    })
-                  }
-                  placeholder="您的个人 Chat ID 或群组 ID"
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-            </div>
-            {testResults.telegram && (
-              <div className={`text-xs p-2.5 rounded-lg border ${testResults.telegram.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700'}`}>
-                {testResults.telegram.text}
-              </div>
-            )}
-            <button
-              type="button"
-              disabled={testingChannel !== null}
-              onClick={() => void handleSaveAndTest('telegram')}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              保存并发送 Telegram 测试消息
-            </button>
-          </div>
-        )}
-
-        {(settings.plugins.epay || settings.plugins.stripe) && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                扩展配置：多协议应用接入（
-                {[settings.plugins.epay && '易支付 EPay', settings.plugins.stripe && 'Stripe Webhook']
-                  .filter(Boolean)
-                  .join(' / ')}
-                ）
-              </h3>
-              {settings.plugins.epay && (
-                <p className="text-xs text-slate-500 mt-1">
-                  易支付兼容网关地址：<span className="font-mono text-slate-800">{activeBaseUrl}/api/v1/epay/</span>
-                  （在独角数卡 / V2Board / WHMCS 填入该 URL、下方生成的 PID 与密钥即可）
-                </p>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">接入站点名称</label>
-                <input
-                  type="text"
-                  value={newAppName}
-                  onChange={(e) => setNewAppName(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">协议类型</label>
-                <select
-                  value={newAppProto}
-                  onChange={(e) => setNewAppProto(e.target.value as IntegrationProtocol)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                >
-                  {settings.plugins.epay && <option value="EPAY_COMPAT">易支付通用协议 (MD5)</option>}
-                  {settings.plugins.stripe && <option value="STRIPE_WEBHOOK">Stripe 风格 Webhook</option>}
-                  <option value="DOLOPAY_REST_V1">DoloPay REST v1</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">默认异步回调 URL</label>
-                <input
-                  type="url"
-                  value={newAppNotifyUrl}
-                  onChange={(e) => setNewAppNotifyUrl(e.target.value)}
-                  placeholder="https://faka.yoursite.com/notify"
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await onCreateApp({
-                    name: newAppName,
-                    protocol: newAppProto,
-                    notifyUrl: newAppNotifyUrl,
-                    returnUrl: '',
-                  });
-                  setAppFeedback(res.msg);
-                  if (res.ok && res.appSecret) {
-                    setOneTimeSecret({
-                      label: `${newAppName} (${res.appId || ''}) 初始 AppSecret`,
-                      value: res.appSecret,
-                    });
-                  }
-                }}
-                className="py-2 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                新增协议应用
-              </button>
-            </div>
-
-            {adminState.connectedApps.length > 1 && (
-              <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2">
-                {adminState.connectedApps.slice(1).map((app) => (
-                  <div key={app.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div>
-                      <span className="font-semibold text-slate-900">{app.name}</span>
-                      <span className="text-slate-400 mx-1.5">·</span>
-                      <span className="text-slate-600">{PROTOCOL_META[app.protocol].shortName}</span>
-                      <div className="font-mono text-[11px] text-slate-500 mt-0.5">
-                        PID/AppID: {app.appId} · KEY: {maskSensitiveSecret(app.appSecret)}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {adminState.pluginRegistry.map((plugin) => {
+                const isEnabled = Boolean(settings.plugins[plugin.id]);
+                const isLocked = adminState.lockedDisabledPlugins.includes(plugin.id);
+                const isToggling = togglingPluginId === plugin.id;
+                return (
+                  <div
+                    key={plugin.id}
+                    className={`bg-white border rounded-xl p-4 flex items-start justify-between gap-4 transition-colors ${
+                      isEnabled ? 'border-blue-300' : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                        <span>{plugin.name}</span>
+                        {isLocked && (
+                          <span className="text-[11px] font-normal text-slate-400">
+                            (环境变量已屏蔽)
+                          </span>
+                        )}
                       </div>
+                      <p className="text-xs text-slate-500 leading-relaxed">{plugin.description}</p>
                     </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        const res = await onRotateAppSecret(app.id);
-                        setAppFeedback(res.msg);
-                        if (res.ok && res.appSecret) {
-                          setOneTimeSecret({
-                            label: `${app.name} (${app.appId}) 新密钥`,
-                            value: res.appSecret,
-                          });
-                        }
-                      }}
-                      className="text-blue-600 hover:underline cursor-pointer shrink-0 inline-flex items-center gap-1"
+                      disabled={isLocked || togglingPluginId !== null}
+                      onClick={() => void handleTogglePlugin(plugin.id)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                        isEnabled
+                          ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
                     >
-                      <RefreshCw className="w-3 h-3" />
-                      重置并复制密钥
+                      {isToggling && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {isToggling ? '处理中...' : isEnabled ? '已启用' : '启用插件'}
                     </button>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {settings.plugins.androidListener && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">扩展配置：安卓通知栏监听 Webhook</h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                配合闲置安卓机 Tasker / NotificationListener 上报到账通知，支持 ±{settings.webhookReplayWindowSeconds}s 防重放与设备流水号幂等
-              </p>
+                );
+              })}
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Webhook 上报接口</label>
-                  <div className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-800">
-                    POST {activeBaseUrl}/api/v1/webhook/notify
+
+            {/* Expanded Configuration Panels for Enabled Optional Plugins */}
+            {settings.plugins.bark && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">扩展配置：Bark iOS 实时强提醒</h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Bark 推送地址 (BARK_PUSH_URL)</label>
+                    <input
+                      type="url"
+                      value={settings.bark.pushUrl}
+                      onChange={(e) =>
+                        setSettings({ ...settings, bark: { ...settings.bark, pushUrl: e.target.value } })
+                      }
+                      placeholder="https://api.day.app/你的DeviceKey/"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">通知分组名</label>
+                    <input
+                      type="text"
+                      value={settings.bark.group}
+                      onChange={(e) =>
+                        setSettings({ ...settings, bark: { ...settings.bark, group: e.target.value } })
+                      }
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                    />
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    监听端 HMAC-SHA256 签名密钥 (DOLOPAY_ANDROID_SECRET)
-                  </label>
-                  <input
-                    type="password"
-                    value={secretInputValue(settings.androidWebhookSecret)}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        androidWebhookSecret:
-                          e.target.value === '' && isMaskedSecret(adminState.settings.androidWebhookSecret)
-                            ? MASKED_SECRET_SENTINEL
-                            : e.target.value,
-                      })
-                    }
-                    placeholder={isMaskedSecret(settings.androidWebhookSecret) ? MASKED_PLACEHOLDER : '输入自定义强密钥'}
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                  />
-                </div>
+                {testResults.bark && (
+                  <div className={`text-xs p-2.5 rounded-lg border ${testResults.bark.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700'}`}>
+                    {testResults.bark.text}
+                  </div>
+                )}
                 <button
                   type="button"
-                  onClick={() => void handleSave()}
-                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  disabled={testingChannel !== null}
+                  onClick={() => void handleSaveAndTest('bark')}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  保存监听密钥
+                  {testingChannel === 'bark' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  保存并发送 Bark 测试推送
                 </button>
               </div>
-              <pre className="p-3.5 bg-slate-900 text-slate-100 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed">
+            )}
+
+            {settings.plugins.telegram && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">扩展配置：Telegram Bot 审批通知</h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Bot Token (TELEGRAM_BOT_TOKEN)</label>
+                    <input
+                      type="password"
+                      value={secretInputValue(settings.telegram.botToken)}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          telegram: {
+                            ...settings.telegram,
+                            botToken:
+                              e.target.value === '' && isMaskedSecret(adminState.settings.telegram.botToken)
+                                ? MASKED_SECRET_SENTINEL
+                                : e.target.value,
+                          },
+                        })
+                      }
+                      placeholder={isMaskedSecret(settings.telegram.botToken) ? MASKED_PLACEHOLDER : '123456789:AAH...'}
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Chat ID (TELEGRAM_CHAT_ID)</label>
+                    <input
+                      type="text"
+                      value={settings.telegram.chatId}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          telegram: { ...settings.telegram, chatId: e.target.value },
+                        })
+                      }
+                      placeholder="您的个人 Chat ID 或群组 ID"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+                {testResults.telegram && (
+                  <div className={`text-xs p-2.5 rounded-lg border ${testResults.telegram.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700'}`}>
+                    {testResults.telegram.text}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={testingChannel !== null}
+                  onClick={() => void handleSaveAndTest('telegram')}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {testingChannel === 'telegram' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  保存并发送 Telegram 测试消息
+                </button>
+              </div>
+            )}
+
+            {(settings.plugins.epay || settings.plugins.stripe) && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    扩展配置：多协议应用接入（
+                    {[settings.plugins.epay && '易支付 EPay', settings.plugins.stripe && 'Stripe Webhook']
+                      .filter(Boolean)
+                      .join(' / ')}
+                    ）
+                  </h3>
+                  {settings.plugins.epay && (
+                    <p className="text-xs text-slate-500 mt-1">
+                      易支付兼容网关地址：<span className="font-mono text-slate-800">{activeBaseUrl}/api/v1/epay/</span>
+                      （在独角数卡 / V2Board / WHMCS 填入该 URL、下方生成的 PID 与密钥即可）
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">接入站点名称</label>
+                    <input
+                      type="text"
+                      value={newAppName}
+                      onChange={(e) => setNewAppName(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">协议类型</label>
+                    <select
+                      value={newAppProto}
+                      onChange={(e) => setNewAppProto(e.target.value as IntegrationProtocol)}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                    >
+                      {settings.plugins.epay && <option value="EPAY_COMPAT">易支付通用协议 (MD5)</option>}
+                      {settings.plugins.stripe && <option value="STRIPE_WEBHOOK">Stripe 风格 Webhook</option>}
+                      <option value="DOLOPAY_REST_V1">DoloPay REST v1</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">默认异步回调 URL</label>
+                    <input
+                      type="url"
+                      value={newAppNotifyUrl}
+                      onChange={(e) => setNewAppNotifyUrl(e.target.value)}
+                      placeholder="https://faka.yoursite.com/notify"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await onCreateApp({
+                        name: newAppName,
+                        protocol: newAppProto,
+                        notifyUrl: newAppNotifyUrl,
+                        returnUrl: '',
+                      });
+                      showToast(res.ok, res.msg);
+                      if (res.ok && res.appSecret) {
+                        setOneTimeSecret({
+                          label: `${newAppName} (${res.appId || ''}) 初始 AppSecret`,
+                          value: res.appSecret,
+                        });
+                      }
+                    }}
+                    className="py-2 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新增协议应用
+                  </button>
+                </div>
+
+                {adminState.connectedApps.length > 1 && (
+                  <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2">
+                    {adminState.connectedApps.slice(1).map((app) => (
+                      <div key={app.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="font-semibold text-slate-900">{app.name}</span>
+                          <span className="text-slate-400 mx-1.5">·</span>
+                          <span className="text-slate-600">{PROTOCOL_META[app.protocol].shortName}</span>
+                          <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                            PID/AppID: {app.appId} · KEY: {maskSensitiveSecret(app.appSecret)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await onRotateAppSecret(app.id);
+                            showToast(res.ok, res.msg);
+                            if (res.ok && res.appSecret) {
+                              setOneTimeSecret({
+                                label: `${app.name} (${app.appId}) 新密钥`,
+                                value: res.appSecret,
+                              });
+                            }
+                          }}
+                          className="text-blue-600 hover:underline cursor-pointer shrink-0 inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          重置并复制密钥
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {settings.plugins.androidListener && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">扩展配置：安卓通知栏监听 Webhook</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    配合闲置安卓机 Tasker / NotificationListener 上报到账通知，支持 ±{settings.webhookReplayWindowSeconds}s 防重放与设备流水号幂等
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Webhook 上报接口</label>
+                      <div className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-800">
+                        POST {activeBaseUrl}/api/v1/webhook/notify
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        监听端 HMAC-SHA256 签名密钥 (DOLOPAY_ANDROID_SECRET)
+                      </label>
+                      <input
+                        type="password"
+                        value={secretInputValue(settings.androidWebhookSecret)}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            androidWebhookSecret:
+                              e.target.value === '' && isMaskedSecret(adminState.settings.androidWebhookSecret)
+                                ? MASKED_SECRET_SENTINEL
+                                : e.target.value,
+                          })
+                        }
+                        placeholder={isMaskedSecret(settings.androidWebhookSecret) ? MASKED_PLACEHOLDER : '输入自定义强密钥'}
+                        className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingSection === 'android'}
+                      onClick={() =>
+                        void handleSavePatch(
+                          'android',
+                          { androidWebhookSecret: settings.androidWebhookSecret },
+                          '安卓监听密钥已保存'
+                        )
+                      }
+                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {savingSection === 'android' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                      保存监听密钥
+                    </button>
+                  </div>
+                  <pre className="p-3.5 bg-slate-900 text-slate-100 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed">
 {`// 安卓监听端 POST 报文格式
 {
   "channel": "alipay",
@@ -1205,119 +1586,144 @@ Content-Type: application/json
   "deviceTxId": "ALI_NOTIFY_99812",
   "sign": "<HMAC_SHA256('channel=alipay&amount=19.90&timestamp=...', secret)>"
 }`}
-              </pre>
-            </div>
-          </div>
-        )}
+                  </pre>
+                </div>
+              </div>
+            )}
 
-        {settings.plugins.centFloat && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">扩展配置：并发分位金额浮动锁 (±0.01)</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">浮动方向策略</label>
-                <select
-                  value={settings.floatStrategy}
-                  onChange={(e) =>
-                    setSettings({ ...settings, floatStrategy: e.target.value as FloatStrategy })
+            {settings.plugins.centFloat && (
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">扩展配置：并发分位金额浮动锁 (±0.01)</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">浮动方向策略</label>
+                    <select
+                      value={settings.floatStrategy}
+                      onChange={(e) =>
+                        setSettings({ ...settings, floatStrategy: e.target.value as FloatStrategy })
+                      }
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                    >
+                      <option value="EXACT_THEN_INCREMENT">优先原价，冲突时向上 +0.01 递增</option>
+                      <option value="EXACT_THEN_DECREMENT">优先原价，冲突时向下 -0.01 立减</option>
+                      <option value="ALWAYS_INCREMENT">始终从 +0.01 起递增</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">最大浮动步数（分）</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={settings.maxFloatSteps}
+                      onChange={(e) =>
+                        setSettings({ ...settings, maxFloatSteps: Number(e.target.value) || 10 })
+                      }
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingSection === 'centFloat'}
+                  onClick={() =>
+                    void handleSavePatch(
+                      'centFloat',
+                      { floatStrategy: settings.floatStrategy, maxFloatSteps: settings.maxFloatSteps },
+                      '分位浮动策略已保存'
+                    )
                   }
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <option value="EXACT_THEN_INCREMENT">优先原价，冲突时向上 +0.01 递增</option>
-                  <option value="EXACT_THEN_DECREMENT">优先原价，冲突时向下 -0.01 立减</option>
-                  <option value="ALWAYS_INCREMENT">始终从 +0.01 起递增</option>
-                </select>
+                  {savingSection === 'centFloat' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  保存分位浮动策略
+                </button>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">最大浮动步数（分）</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={settings.maxFloatSteps}
-                  onChange={(e) =>
-                    setSettings({ ...settings, maxFloatSteps: Number(e.target.value) || 10 })
-                  }
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleSave()}
-              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-            >
-              保存分位浮动策略
-            </button>
+            )}
           </div>
         )}
       </section>
 
       {/* =================================================================== */}
-      {/* SECTION 4: Admin Password Rotation */}
+      {/* SECTION 5: Admin Password Rotation (Collapsed by Default) */}
       {/* =================================================================== */}
-      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-        <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
-          <KeyRound className="w-4 h-4 text-slate-700" />
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">修改管理后台口令</h2>
-            <p className="text-[11px] text-slate-500 mt-0.5">
-              修改后将自动轮换会话签名密钥，其他设备上已登录的旧会话将立即失效
-            </p>
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowPasswordSection((v) => !v)}
+          className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50/70 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <KeyRound className="w-4 h-4 text-slate-600 shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900">修改管理后台口令</h2>
+              <p className="text-xs text-slate-500 mt-0.5 truncate">
+                修改后将自动轮换会话签名密钥，其他设备上已登录的旧会话将立即失效
+              </p>
+            </div>
           </div>
-        </div>
+          {showPasswordSection ? (
+            <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+          )}
+        </button>
 
-        <form onSubmit={handlePasswordChangeSubmit} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
-          <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">当前口令</label>
-            <input
-              type="password"
-              value={currentPwd}
-              onChange={(e) => setCurrentPwd(e.target.value)}
-              placeholder="输入当前管理员口令"
-              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">新口令（至少 10 位）</label>
-            <input
-              type="password"
-              value={newPwd}
-              onChange={(e) => setNewPwd(e.target.value)}
-              placeholder="输入新强口令"
-              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">确认新口令</label>
-            <input
-              type="password"
-              value={confirmNewPwd}
-              onChange={(e) => setConfirmNewPwd(e.target.value)}
-              placeholder="再次输入新口令"
-              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={pwdSubmitting}
-            className="py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            {pwdSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
-            更新口令
-          </button>
-        </form>
+        {showPasswordSection && (
+          <div className="px-5 pb-5 pt-4 border-t border-slate-100 space-y-4">
+            <form onSubmit={handlePasswordChangeSubmit} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">当前口令</label>
+                <input
+                  type="password"
+                  value={currentPwd}
+                  onChange={(e) => setCurrentPwd(e.target.value)}
+                  placeholder="输入当前管理员口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">新口令（至少 10 位）</label>
+                <input
+                  type="password"
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                  placeholder="输入新强口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">确认新口令</label>
+                <input
+                  type="password"
+                  value={confirmNewPwd}
+                  onChange={(e) => setConfirmNewPwd(e.target.value)}
+                  placeholder="再次输入新口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={pwdSubmitting}
+                className="py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {pwdSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                更新口令
+              </button>
+            </form>
 
-        {pwdFeedback && (
-          <div
-            role="status"
-            className={`p-2.5 rounded-lg text-xs border ${
-              pwdFeedback.ok
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-700'
-            }`}
-          >
-            {pwdFeedback.text}
+            {pwdFeedback && (
+              <div
+                role="status"
+                className={`p-2.5 rounded-lg text-xs border ${
+                  pwdFeedback.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {pwdFeedback.text}
+              </div>
+            )}
           </div>
         )}
       </section>
