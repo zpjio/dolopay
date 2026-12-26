@@ -30,8 +30,8 @@ const TERMINAL_PRIVACY_WINDOW_MS = 3600_000; // 1 hour
 export function createPublicRoutes(ctx: GatewayContext): Router {
   const router = Router();
 
-  // Health check (verifies storage liveness & exposes operational telemetry)
-  router.get('/api/health', (_req, res) => {
+  // Health check (verifies storage liveness & exposes operational telemetry; supports both /api/health and /healthz)
+  router.get(['/api/health', '/healthz'], (_req, res) => {
     const storageOk = ctx.store.ping();
     const payload = {
       status: storageOk ? 'ok' : 'degraded',
@@ -43,6 +43,7 @@ export function createPublicRoutes(ctx: GatewayContext): Router {
       activeSseConnections: getActiveSseConnectionCount(),
       pendingWebhookRetries: ctx.getPendingWebhookRetryCount(),
     };
+    res.setHeader('Cache-Control', 'no-store');
     res.status(storageOk ? 200 : 503).json(payload);
   });
 
