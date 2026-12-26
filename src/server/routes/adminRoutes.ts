@@ -1,6 +1,6 @@
 /**
  * @license
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 import crypto from 'crypto';
@@ -188,7 +188,9 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
     const freshToken = signAdminSessionToken('dolopay_admin', nowMs, nowMs + 12 * 3600_000, ctx.sessionSecret);
     return res.json({
       code: 0,
-      msg: '管理员口令已更新，所有旧会话已自动失效',
+      msg: process.env.DOLOPAY_ADMIN_PASSWORD?.trim()
+        ? '管理员口令已更新（提示：检测到环境变量 DOLOPAY_ADMIN_PASSWORD，重启后将以环境变量为准，请同步修改 .env）'
+        : '管理员口令已更新，所有旧会话已自动失效',
       data: { token: freshToken, expiresAt: nowMs + 12 * 3600_000 },
     });
   });

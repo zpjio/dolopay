@@ -7,7 +7,7 @@
 **专为独立开发者打造的轻量级个人收款码与多渠道审批网关**  
 *Lightweight Personal QR Code Payment & Multi-Channel Approval Gateway for Indie Developers*
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Fee](https://img.shields.io/badge/Gateway%20Fee-0%25%20Direct-10B981.svg)](#)
 [![Core](https://img.shields.io/badge/Default-Email%20%7C%20Feishu%20%7C%20DingTalk%20%7C%20WeCom-2563EB.svg)](#三3-分钟开箱即用部署指南)
 [![Plugins](https://img.shields.io/badge/Plugins-UnionPay%20%7C%20EPay%20%7C%20Android-0F172A.svg)](#五模块化扩展与按需裁剪指南)
@@ -235,4 +235,4 @@ npm run build
 
 ## 八、 开源许可 (License)
 
-Copyright © 2026 **zpjio**. 本项目基于 [**Apache-2.0 License**](./LICENSE) 开源（归属声明见 [`NOTICE`](./NOTICE)）。本软件按“原样（AS IS）”提供，部署者须自行确保业务符合当地法律法规及对应支付平台条款。
+Copyright © 2026 **zpjio**. 本项目基于 [**MIT License**](./LICENSE) 开源。本软件按“原样（AS IS）”提供，部署者须自行确保业务符合当地法律法规及对应支付平台条款。

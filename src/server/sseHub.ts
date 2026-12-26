@@ -1,6 +1,6 @@
 /**
  * @license
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 import type { Response } from 'express';
@@ -67,4 +67,18 @@ export function broadcastOrderStatus(orderId: string, payload: Record<string, un
   if (set.size === 0) {
     subscribers.delete(orderId);
   }
+}
+
+export function closeAllSseConnections() {
+  for (const set of subscribers.values()) {
+    for (const res of Array.from(set)) {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+    set.clear();
+  }
+  subscribers.clear();
 }
