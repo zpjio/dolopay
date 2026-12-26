@@ -63,6 +63,7 @@ export interface AdminStatePayload {
   settings: GatewaySettings;
   pluginRegistry: PluginDescriptor[];
   lockedDisabledPlugins: OptionalPluginId[];
+  lockedEnabledPlugins?: OptionalPluginId[];
   qrSlots: Record<PaymentChannel, QrSlotWithImage>;
   connectedApps: ConnectedApp[];
   orders: AdminOrderRecord[];

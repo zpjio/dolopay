@@ -52,6 +52,12 @@ const ADMIN_STATE_MAX_RECENT_ORDERS = 500;
 export function createAdminRoutes(ctx: GatewayContext): Router {
   const router = Router();
 
+  // Prevent browser or CDN/proxy caching of admin state & mutations
+  router.use('/api/v1/admin', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   const resolveAuthMode = (): 'ENV_PASSWORD' | 'CLAIMED_HASH' | 'NEEDS_BOOTSTRAP' => {
     if (process.env.DOLOPAY_ADMIN_PASSWORD?.trim()) return 'ENV_PASSWORD';
     return ctx.adminPasswordHash ? 'CLAIMED_HASH' : 'NEEDS_BOOTSTRAP';
@@ -239,6 +245,7 @@ export function createAdminRoutes(ctx: GatewayContext): Router {
         authMode: resolveAuthMode(),
         pluginRegistry: OPTIONAL_PLUGIN_REGISTRY,
         lockedDisabledPlugins: resolvedPlugins.lockedDisabled,
+        lockedEnabledPlugins: resolvedPlugins.lockedEnabled,
         qrSlots: ctx.buildQrSlotsStatusForClient(),
         connectedApps: sanitizeConnectedAppsForAdmin(ctx.connectedApps),
         orders: boundedOrders.map((o) => ({

@@ -70,7 +70,7 @@ export default function App() {
 
   const fetchPublicConfig = useCallback(async () => {
     try {
-      const resp = await fetch('/api/v1/public/config');
+      const resp = await fetch('/api/v1/public/config', { cache: 'no-store' });
       const body = await resp.json();
       if (resp.ok && body.code === 0) {
         setPublicConfig(body.data);
@@ -108,6 +108,7 @@ export default function App() {
       setLoadingAdmin(true);
       try {
         const resp = await fetch('/api/v1/admin/state', {
+          cache: 'no-store',
           headers: { Authorization: `Bearer ${tok}` },
         });
         if (resp.status === 401) {
@@ -138,20 +139,25 @@ export default function App() {
   }, [adminToken, activeTab, fetchAdminState]);
 
   const adminFetch = async (url: string, init: RequestInit = {}) => {
-    const resp = await fetch(url, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        ...(init.headers || {}),
-      },
-    });
-    const body = await resp.json().catch(() => ({ code: 5000, msg: '服务端响应异常' }));
-    if (resp.status === 401) {
-      setAdminToken(null);
-      setAdminState(null);
+    try {
+      const resp = await fetch(url, {
+        cache: 'no-store',
+        ...init,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+          ...(init.headers || {}),
+        },
+      });
+      const body = await resp.json().catch(() => ({ code: 5000, msg: '服务端响应异常' }));
+      if (resp.status === 401) {
+        setAdminToken(null);
+        setAdminState(null);
+      }
+      return { ok: resp.ok && body.code === 0, body };
+    } catch {
+      return { ok: false, body: { code: 5000, msg: '无法连接服务端，请检查网络或服务状态' } };
     }
-    return { ok: resp.ok && body.code === 0, body };
   };
 
   const handleAdminAuthSubmit = async (e: React.FormEvent) => {
@@ -404,26 +410,30 @@ export default function App() {
                 return ok && body.data ? (body.data as PaginatedAdminOrdersPayload) : null;
               }}
               onApproveOrder={async (orderId) => {
-                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/approve`, {
+                const { ok, body } = await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/approve`, {
                   method: 'POST',
                 });
-                await fetchAdminState();
+                if (ok) await fetchAdminState();
+                return { ok, msg: body.msg || (ok ? '订单已核销放行' : '核销失败') };
               }}
               onRejectOrder={async (orderId) => {
-                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/reject`, {
+                const { ok, body } = await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/reject`, {
                   method: 'POST',
                 });
-                await fetchAdminState();
+                if (ok) await fetchAdminState();
+                return { ok, msg: body.msg || (ok ? '订单已驳回' : '驳回失败') };
               }}
               onRetryWebhook={async (orderId) => {
-                await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/retry-webhook`, {
+                const { ok, body } = await adminFetch(`/api/v1/admin/orders/${encodeURIComponent(orderId)}/retry-webhook`, {
                   method: 'POST',
                 });
-                await fetchAdminState();
+                if (ok) await fetchAdminState();
+                return { ok, msg: body.msg || (ok ? '回调已重发' : '重发回调失败') };
               }}
               onClearDemoOrders={async () => {
-                await adminFetch('/api/v1/admin/orders/clear-demo', { method: 'POST' });
-                await fetchAdminState();
+                const { ok, body } = await adminFetch('/api/v1/admin/orders/clear-demo', { method: 'POST' });
+                if (ok) await fetchAdminState();
+                return { ok, msg: body.msg || (ok ? '已清空演示订单' : '清空失败') };
               }}
               onOpenMobileApprovePreview={(orderId, token) => {
                 setApproveRoute({ orderId, token });
@@ -479,12 +489,16 @@ export default function App() {
           {activeTab === 'settings' && adminToken && adminState && (
             <ApprovalAndPluginsView
               adminState={adminState}
+              onNavigateToQrSetup={() => setActiveTab('qrcodes')}
               onSaveSettings={async (patch: Partial<GatewaySettings>) => {
                 const { ok, body } = await adminFetch('/api/v1/admin/settings', {
                   method: 'PUT',
                   body: JSON.stringify(patch),
                 });
                 if (ok) {
+                  if (body.data) {
+                    setAdminState((prev) => (prev ? { ...prev, settings: body.data as GatewaySettings } : prev));
+                  }
                   await fetchAdminState();
                   await fetchPublicConfig();
                 }
