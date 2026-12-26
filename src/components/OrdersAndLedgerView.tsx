@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Download,
   ExternalLink,
+  Loader2,
   RefreshCw,
   Search,
   Shield,
@@ -21,10 +22,23 @@ import {
 import { centsToYuan } from '../shared/format';
 import type { OrderStatus, PaymentChannel } from '../shared/types';
 import { CHANNEL_META } from '../shared/constants';
-import type { AdminOrderRecord, AdminStatePayload } from '../types/api';
+import type {
+  AdminOrderRecord,
+  AdminStatePayload,
+  PaginatedAdminOrdersPayload,
+} from '../types/api';
+
+interface OrdersPageQuery {
+  page: number;
+  pageSize: number;
+  status: 'ALL' | OrderStatus;
+  channel: 'ALL' | PaymentChannel;
+  q: string;
+}
 
 interface OrdersAndLedgerViewProps {
   adminState: AdminStatePayload;
+  onFetchOrdersPage?: (params: OrdersPageQuery) => Promise<PaginatedAdminOrdersPayload | null>;
   onApproveOrder: (orderId: string) => Promise<void>;
   onRejectOrder: (orderId: string) => Promise<void>;
   onRetryWebhook: (orderId: string) => Promise<void>;
@@ -47,10 +61,27 @@ const SETTLEMENT_LABEL: Record<string, string> = {
   ANDROID_WEBHOOK: '安卓监听自动核销',
 };
 
-const PAGE_SIZE = 20;
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+
+function buildPageNumbers(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) pages.push('ellipsis');
+  for (let p = start; p <= end; p += 1) {
+    pages.push(p);
+  }
+  if (end < total - 1) pages.push('ellipsis');
+  pages.push(total);
+  return pages;
+}
 
 export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   adminState,
+  onFetchOrdersPage,
   onApproveOrder,
   onRejectOrder,
   onRetryWebhook,
@@ -62,42 +93,108 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
   const [channelFilter, setChannelFilter] = useState<'ALL' | PaymentChannel>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [pageSize, setPageSize] = useState<number>(20);
   const [currentPage, setCurrentPage] = useState(1);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const [serverPageData, setServerPageData] = useState<PaginatedAdminOrdersPayload | null>(null);
+  const [loadingPage, setLoadingPage] = useState(false);
+
   const [showAuditLogs, setShowAuditLogs] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const awaitingOrders = orders.filter((o) => o.status === 'AWAITING_APPROVAL');
   const hasDemoOrders = orders.some((o) => o.isDemo);
 
-  const filteredOrders = orders.filter((o) => {
+  // Debounce search input before hitting server pagination endpoint
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Reset to page 1 whenever filters or page size change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [statusFilter, channelFilter, debouncedQuery, pageSize]);
+
+  // Fetch server-side paginated orders whenever page/filter/adminState changes
+  useEffect(() => {
+    if (!onFetchOrdersPage) return;
+    let cancelled = false;
+    setLoadingPage(true);
+    onFetchOrdersPage({
+      page: currentPage,
+      pageSize,
+      status: statusFilter,
+      channel: channelFilter,
+      q: debouncedQuery,
+    })
+      .then((res) => {
+        if (!cancelled && res) {
+          setServerPageData(res);
+          if (res.page > res.totalPages && res.totalPages >= 1) {
+            setCurrentPage(res.totalPages);
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPage(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    onFetchOrdersPage,
+    currentPage,
+    pageSize,
+    statusFilter,
+    channelFilter,
+    debouncedQuery,
+    reloadTick,
+    orders,
+  ]);
+
+  // Fallback local filtering when server pagination callback is not provided
+  const localFilteredOrders = orders.filter((o) => {
     if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
     if (channelFilter !== 'ALL' && o.channel !== channelFilter) return false;
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedQuery) return true;
+    const q = debouncedQuery.toLowerCase();
     return (
       o.id.toLowerCase().includes(q) ||
       o.outTradeNo.toLowerCase().includes(q) ||
       o.productTitle.toLowerCase().includes(q) ||
       o.payerNickName.toLowerCase().includes(q) ||
       o.payerEmail.toLowerCase().includes(q) ||
-      o.remarkCode.includes(q)
+      o.remarkCode.toLowerCase().includes(q)
     );
   });
 
-  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE));
+  const useServerPaging = Boolean(onFetchOrdersPage && serverPageData);
+  const totalCount = useServerPaging ? serverPageData!.total : localFilteredOrders.length;
+  const totalPages = useServerPaging
+    ? Math.max(1, serverPageData!.totalPages)
+    : Math.max(1, Math.ceil(localFilteredOrders.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
-  const paginatedOrders = filteredOrders.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const paginatedOrders = useServerPaging
+    ? serverPageData!.items
+    : localFilteredOrders.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [statusFilter, channelFilter, searchQuery]);
+  const rangeStart = totalCount === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const rangeEnd = totalCount === 0 ? 0 : Math.min(totalCount, (safePage - 1) * pageSize + paginatedOrders.length);
+  const pageNumbers = buildPageNumbers(safePage, totalPages);
 
   const handleAction = async (orderId: string, fn: () => Promise<void>, successText: string) => {
     setBusyId(orderId);
     setNotice(null);
     try {
       await fn();
+      setReloadTick((t) => t + 1);
       setNotice(successText);
     } finally {
       setBusyId(null);
@@ -110,45 +207,66 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
     return `"${neutralized.replace(/"/g, '""')}"`;
   };
 
-  const handleExportCsv = () => {
-    const headers = [
-      '订单号',
-      '外部单号',
-      '商品项目',
-      '渠道',
-      '实付金额(元)',
-      '付款口令',
-      '状态',
-      '核销方式',
-      '付款人',
-      '邮箱',
-      '创建时间',
-    ];
-    const rows = filteredOrders.map((o) => [
-      formatSafeCsvCell(o.id),
-      formatSafeCsvCell(o.outTradeNo),
-      formatSafeCsvCell(o.productTitle),
-      formatSafeCsvCell(CHANNEL_META[o.channel].shortName),
-      formatSafeCsvCell(centsToYuan(o.actualAmountCents)),
-      formatSafeCsvCell(o.remarkCode),
-      formatSafeCsvCell(STATUS_LABEL[o.status].text),
-      formatSafeCsvCell(
-        o.settlementMethod ? SETTLEMENT_LABEL[o.settlementMethod] || o.settlementMethod : ''
-      ),
-      formatSafeCsvCell(o.payerNickName),
-      formatSafeCsvCell(o.payerEmail),
-      formatSafeCsvCell(new Date(o.createdAt).toISOString()),
-    ]);
-    const csv =
-      '\uFEFF' +
-      [headers.map(formatSafeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dolopay-orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      let exportSource: AdminOrderRecord[] = paginatedOrders;
+      if (onFetchOrdersPage && totalCount > paginatedOrders.length) {
+        const res = await onFetchOrdersPage({
+          page: 1,
+          pageSize: 200,
+          status: statusFilter,
+          channel: channelFilter,
+          q: debouncedQuery,
+        });
+        if (res?.items) {
+          exportSource = res.items;
+        }
+      } else if (!onFetchOrdersPage) {
+        exportSource = localFilteredOrders;
+      }
+
+      const headers = [
+        '订单号',
+        '外部单号',
+        '商品项目',
+        '渠道',
+        '实付金额(元)',
+        '付款口令',
+        '状态',
+        '核销方式',
+        '付款人',
+        '邮箱',
+        '创建时间',
+      ];
+      const rows = exportSource.map((o) => [
+        formatSafeCsvCell(o.id),
+        formatSafeCsvCell(o.outTradeNo),
+        formatSafeCsvCell(o.productTitle),
+        formatSafeCsvCell(CHANNEL_META[o.channel].shortName),
+        formatSafeCsvCell(centsToYuan(o.actualAmountCents)),
+        formatSafeCsvCell(o.remarkCode),
+        formatSafeCsvCell(STATUS_LABEL[o.status].text),
+        formatSafeCsvCell(
+          o.settlementMethod ? SETTLEMENT_LABEL[o.settlementMethod] || o.settlementMethod : ''
+        ),
+        formatSafeCsvCell(o.payerNickName),
+        formatSafeCsvCell(o.payerEmail),
+        formatSafeCsvCell(new Date(o.createdAt).toISOString()),
+      ]);
+      const csv =
+        '\uFEFF' +
+        [headers.map(formatSafeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dolopay-orders-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportingCsv(false);
+    }
   };
 
   return (
@@ -387,20 +505,24 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
 
             <button
               type="button"
-              onClick={() => void onRefresh()}
+              onClick={async () => {
+                await onRefresh();
+                setReloadTick((t) => t + 1);
+              }}
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingPage ? 'animate-spin' : ''}`} />
               刷新
             </button>
 
             <button
               type="button"
-              onClick={handleExportCsv}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              disabled={exportingCsv}
+              onClick={() => void handleExportCsv()}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              导出 CSV
+              {exportingCsv ? '导出中...' : '导出 CSV'}
             </button>
 
             {hasDemoOrders && (
@@ -418,13 +540,18 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
           </div>
         </div>
 
-        {filteredOrders.length === 0 ? (
+        {loadingPage && paginatedOrders.length === 0 ? (
+          <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            正在加载订单列表...
+          </div>
+        ) : totalCount === 0 ? (
           <div className="py-12 text-center text-sm text-slate-500">
             当前筛选条件下暂无订单记录
           </div>
         ) : (
           <>
-            <div className="overflow-x-auto">
+            <div className={`overflow-x-auto transition-opacity ${loadingPage ? 'opacity-60' : ''}`}>
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500 font-medium">
@@ -538,33 +665,74 @@ export const OrdersAndLedgerView: React.FC<OrdersAndLedgerViewProps> = ({
               </table>
             </div>
 
-            {totalPages > 1 && (
-              <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-600">
-                <span>
-                  共 {filteredOrders.length} 笔 · 第 {safePage} / {totalPages} 页
+            {/* Pagination Footer */}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-slate-100 text-xs text-slate-600">
+              <div className="flex items-center gap-3 flex-wrap">
+                <span className="tabular-nums">
+                  共 {totalCount} 笔 · 显示第 {rangeStart}-{rangeEnd} 条
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={safePage <= 1}
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                <label className="inline-flex items-center gap-1.5 text-slate-500">
+                  <span>每页</span>
+                  <select
+                    aria-label="每页显示条数"
+                    value={pageSize}
+                    onChange={(e) => setPageSize(Number(e.target.value))}
+                    className="px-2 py-1 text-xs bg-white border border-slate-200 rounded-md text-slate-700 focus:outline-none focus:border-blue-600"
                   >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                    上一页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={safePage >= totalPages}
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    下一页
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                    {PAGE_SIZE_OPTIONS.map((size) => (
+                      <option key={size} value={size}>
+                        {size} 条
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
-            )}
+
+              <div className="flex items-center gap-1 flex-wrap">
+                <button
+                  type="button"
+                  disabled={safePage <= 1 || loadingPage}
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  上一页
+                </button>
+
+                {pageNumbers.map((item, idx) =>
+                  item === 'ellipsis' ? (
+                    <span key={`ellipsis-${idx}`} className="px-1.5 text-slate-400 select-none">
+                      ...
+                    </span>
+                  ) : (
+                    <button
+                      key={item}
+                      type="button"
+                      disabled={loadingPage}
+                      onClick={() => setCurrentPage(item)}
+                      aria-current={item === safePage ? 'page' : undefined}
+                      className={`min-w-[28px] px-2 py-1 rounded-md border font-mono tabular-nums transition-colors cursor-pointer ${
+                        item === safePage
+                          ? 'bg-slate-900 text-white border-slate-900 font-semibold'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {item}
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages || loadingPage}
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-2.5 py-1 bg-white hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                >
+                  下一页
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
           </>
         )}
       </section>
