@@ -6,8 +6,12 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then \
+      npm ci --no-audit --no-fund; \
+    else \
+      npm install --no-audit --no-fund; \
+    fi
 
 COPY . .
 RUN npm run build
@@ -21,8 +25,12 @@ ENV HOST=0.0.0.0
 ENV PORT=3000
 ENV DOLOPAY_DATA_DIR=/data
 
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then \
+      npm ci --omit=dev --no-audit --no-fund; \
+    else \
+      npm install --omit=dev --no-audit --no-fund; \
+    fi && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
@@ -30,7 +38,7 @@ COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
 
-RUN mkdir -p /data && chown -R node:node /app /data
+RUN mkdir -p /data && chmod 700 /data && chown -R node:node /app /data
 
 USER node
 EXPOSE 3000

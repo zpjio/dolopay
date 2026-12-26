@@ -47,6 +47,7 @@ import {
   parseTrustProxySetting,
   sanitizeOriginFromHeaders,
   sanitizeSettingsForAdmin,
+  strictDecryptSecretValue,
   validateSafeHttpUrl,
   validateSafeOutboundUrl,
   validateSafeSmtpHost,
@@ -532,6 +533,98 @@ test('GatewayStateStore persists > 500 orders without truncation and encrypts se
     if (prevStorage === undefined) delete process.env.DOLOPAY_STORAGE;
     else process.env.DOLOPAY_STORAGE = prevStorage;
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('strictDecryptSecretValue fails fast on missing or wrong master key', () => {
+  const masterKey = 'master-key-for-strict-decrypt-test';
+  const encrypted = encryptSecretValue('top_secret_token_888', masterKey);
+  assert.equal(strictDecryptSecretValue(encrypted, masterKey, 'test.field'), 'top_secret_token_888');
+  assert.equal(strictDecryptSecretValue('plain_value', '', 'test.field'), 'plain_value');
+
+  assert.throws(
+    () => strictDecryptSecretValue(encrypted, '', 'test.field'),
+    /DOLOPAY_MASTER_KEY/
+  );
+  assert.throws(
+    () => strictDecryptSecretValue(encrypted, 'wrong-master-key', 'test.field'),
+    /test\.field/
+  );
+});
+
+test('GatewayStateStore SQLite incremental writes, ping, close, and fail-fast masterKey reload', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dolopay-sqlite-test-'));
+  const prevStorage = process.env.DOLOPAY_STORAGE;
+  try {
+    process.env.DOLOPAY_STORAGE = 'sqlite';
+    const masterKey = 'sqlite_master_key_32_bytes_minimum';
+    const store = new GatewayStateStore(tmpDir, masterKey);
+    await store.init();
+    const nodeMajor = Number(process.versions.node.split('.')[0] || 0);
+    if (nodeMajor >= 22) {
+      assert.equal(store.backend, 'sqlite');
+    } else {
+      assert.ok(store.backend === 'sqlite' || store.backend === 'json');
+    }
+    assert.equal(store.ping(), true);
+
+    const settings = createInitialGatewaySettings({ androidWebhookSecret: 'android_sec_1' });
+    settings.email.pass = 'smtp_secret_sqlite';
+    const order1 = createDummyOrder({ id: 'DP_SQL_1', outTradeNo: 'SQL_OUT_1', status: 'PENDING_PAYMENT' });
+    const order2 = createDummyOrder({ id: 'DP_SQL_2', outTradeNo: 'SQL_OUT_2', status: 'PENDING_PAYMENT' });
+
+    const baseSnapshot = {
+      adminPasswordHash: hashAdminPassword('StrongSqlitePass123!'),
+      sessionSecret: 'dpsess_sqlite',
+      approvalSecret: 'dpap_sqlite',
+      trustedAdminOrigin: 'https://pay.example.com',
+      settings,
+      qrSlots: {
+        alipay: { channel: 'alipay' as const, enabled: true, displayName: '支付宝', accountMask: '', paymentTip: '', updatedAt: 1 },
+        wechat: { channel: 'wechat' as const, enabled: true, displayName: '微信', accountMask: '', paymentTip: '', updatedAt: 1 },
+        unionpay: { channel: 'unionpay' as const, enabled: false, displayName: '云闪付', accountMask: '', paymentTip: '', updatedAt: 1 },
+      },
+      connectedApps: [],
+      orders: [order1, order2],
+      securityAuditLogs: [],
+    };
+
+    // Initial full sync
+    store.markFullSync();
+    await store.scheduleSave(baseSnapshot);
+    await store.flush();
+
+    // Incremental update of order1 and deletion of order2
+    const paidOrder1: DoloPayOrder = { ...order1, status: 'PAID', paidAt: 1_700_000_123_000 };
+    store.markOrderDirty(paidOrder1.id);
+    store.markOrderDeleted(order2.id);
+    await store.scheduleSave({
+      ...baseSnapshot,
+      orders: [paidOrder1],
+    });
+    await store.flush();
+    await store.close();
+
+    // Reload with correct master key -> verifies incremental update & delete persisted
+    const storeReload = new GatewayStateStore(tmpDir, masterKey);
+    await storeReload.init();
+    const loaded = storeReload.load();
+    assert.ok(loaded);
+    assert.equal(loaded.orders?.length, 1);
+    assert.equal(loaded.orders?.[0].id, 'DP_SQL_1');
+    assert.equal(loaded.orders?.[0].status, 'PAID');
+    assert.equal(loaded.settings?.email.pass, 'smtp_secret_sqlite');
+    await storeReload.close();
+
+    // Reload with wrong master key -> must throw (Fail-Fast)
+    const storeWrongKey = new GatewayStateStore(tmpDir, 'wrong_master_key_value');
+    await storeWrongKey.init();
+    assert.throws(() => storeWrongKey.load(), /email\.pass|DOLOPAY_MASTER_KEY/);
+    await storeWrongKey.close();
+  } finally {
+    if (prevStorage === undefined) delete process.env.DOLOPAY_STORAGE;
+    else process.env.DOLOPAY_STORAGE = prevStorage;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

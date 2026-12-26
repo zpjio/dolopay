@@ -18,21 +18,32 @@ import { CHANNEL_META } from '../../shared/constants';
 import type { GatewayContext } from '../context';
 import { dispatchApprovalNotifications } from '../notifiers';
 import { maskEmailForPrivacy } from '../security';
-import { broadcastOrderStatus, subscribeOrderEvents } from '../sseHub';
+import {
+  broadcastOrderStatus,
+  canAcceptSseConnection,
+  getActiveSseConnectionCount,
+  subscribeOrderEvents,
+} from '../sseHub';
 
 const TERMINAL_PRIVACY_WINDOW_MS = 3600_000; // 1 hour
 
 export function createPublicRoutes(ctx: GatewayContext): Router {
   const router = Router();
 
-  // Health check
+  // Health check (verifies storage liveness & exposes operational telemetry)
   router.get('/api/health', (_req, res) => {
-    res.json({
-      status: 'ok',
+    const storageOk = ctx.store.ping();
+    const payload = {
+      status: storageOk ? 'ok' : 'degraded',
       service: 'DoloPay Indie Personal Payment Gateway',
       version: '3.3.0',
       storage: ctx.store.backend,
-    });
+      storageOk,
+      uptimeSeconds: Math.floor(process.uptime()),
+      activeSseConnections: getActiveSseConnectionCount(),
+      pendingWebhookRetries: ctx.getPendingWebhookRetryCount(),
+    };
+    res.status(storageOk ? 200 : 503).json(payload);
   });
 
   // Public cashier configuration
@@ -268,6 +279,16 @@ export function createPublicRoutes(ctx: GatewayContext): Router {
       void ctx.saveState();
     }
 
+    if (
+      (order.status === 'PENDING_PAYMENT' || order.status === 'AWAITING_APPROVAL') &&
+      !canAcceptSseConnection()
+    ) {
+      return res.status(503).json({
+        code: 503,
+        msg: '实时推送通道当前较忙，前端将自动回退轮询查询状态',
+      });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -340,6 +361,14 @@ export function createPublicRoutes(ctx: GatewayContext): Router {
       });
     }
 
+    // Per-order concurrency lock prevents duplicate notification storms from simultaneous clicks
+    if (ctx.notifyingOrderIds.has(target.id)) {
+      return res.status(429).json({
+        code: 429,
+        msg: '正在发送核销提醒，请勿重复点击',
+      });
+    }
+
     const currentNotifyCount = target.notifyCount || 0;
     if (currentNotifyCount >= 3) {
       return res.status(429).json({
@@ -355,49 +384,61 @@ export function createPublicRoutes(ctx: GatewayContext): Router {
       });
     }
 
-    const baseUrl = ctx.resolveTrustedPublicBaseUrl();
-    const approvalUrl = ctx.buildOrderApprovalUrl(baseUrl, target);
+    ctx.notifyingOrderIds.add(target.id);
+    try {
+      const baseUrl = ctx.resolveTrustedPublicBaseUrl();
+      const approvalUrl = ctx.buildOrderApprovalUrl(baseUrl, target);
 
-    const updatedOrder: DoloPayOrder = {
-      ...target,
-      status: 'AWAITING_APPROVAL',
-      expiresAt: Math.max(target.expiresAt, nowMs + 600_000),
-      lastNotifiedAt: nowMs,
-      notifyCount: currentNotifyCount + 1,
-    };
+      // Update order state synchronously BEFORE awaiting outbound notifications
+      const preDispatchOrder: DoloPayOrder = {
+        ...target,
+        status: 'AWAITING_APPROVAL',
+        expiresAt: Math.max(target.expiresAt, nowMs + 600_000),
+        lastNotifiedAt: nowMs,
+        notifyCount: currentNotifyCount + 1,
+      };
+      ctx.replaceOrder(preDispatchOrder);
+      broadcastOrderStatus(preDispatchOrder.id, ctx.buildPublicOrderPayload(preDispatchOrder));
 
-    const logs = await dispatchApprovalNotifications(ctx.settings, {
-      order: updatedOrder,
-      approvalUrl,
-    });
-    updatedOrder.notificationLogs = [...logs, ...(target.notificationLogs || [])].slice(0, 15);
+      const logs = await dispatchApprovalNotifications(ctx.settings, {
+        order: preDispatchOrder,
+        approvalUrl,
+      });
 
-    ctx.replaceOrder(updatedOrder);
-    broadcastOrderStatus(updatedOrder.id, ctx.buildPublicOrderPayload(updatedOrder));
+      // Re-read latest order in case admin approved/rejected concurrently while dispatching
+      const latestOrder = ctx.getOrderById(target.id) || preDispatchOrder;
+      const mergedOrder: DoloPayOrder = {
+        ...latestOrder,
+        notificationLogs: [...logs, ...(latestOrder.notificationLogs || [])].slice(0, 15),
+      };
+      ctx.replaceOrder(mergedOrder);
 
-    const deliveredNames = logs
-      .filter((l) => l.ok && !l.skipped)
-      .map((l) => l.channelName)
-      .join(' / ');
+      const deliveredNames = logs
+        .filter((l) => l.ok && !l.skipped)
+        .map((l) => l.channelName)
+        .join(' / ');
 
-    ctx.appendAuditLog(
-      'INFO',
-      'NOTIFIER_DISPATCHED',
-      clientIp,
-      `买家申报订单 ${updatedOrder.id} (¥${centsToYuan(updatedOrder.actualAmountCents)} · 口令 ${updatedOrder.remarkCode}) 已支付${deliveredNames ? `，已推送至 [${deliveredNames}]` : ''}`
-    );
-    void ctx.saveState();
+      ctx.appendAuditLog(
+        'INFO',
+        'NOTIFIER_DISPATCHED',
+        clientIp,
+        `买家申报订单 ${mergedOrder.id} (¥${centsToYuan(mergedOrder.actualAmountCents)} · 口令 ${mergedOrder.remarkCode}) 已支付${deliveredNames ? `，已推送至 [${deliveredNames}]` : ''}`
+      );
+      void ctx.saveState();
 
-    return res.json({
-      code: 0,
-      msg: deliveredNames
-        ? `已通过 ${deliveredNames} 发送核销提醒，站长确认后本页自动跳转`
-        : '已提交付款申报，等待站长确认核销',
-      data: {
-        orderId: updatedOrder.id,
-        status: updatedOrder.status,
-      },
-    });
+      return res.json({
+        code: 0,
+        msg: deliveredNames
+          ? `已通过 ${deliveredNames} 发送核销提醒，站长确认后本页自动跳转`
+          : '已提交付款申报，等待站长确认核销',
+        data: {
+          orderId: mergedOrder.id,
+          status: mergedOrder.status,
+        },
+      });
+    } finally {
+      ctx.notifyingOrderIds.delete(target.id);
+    }
   });
 
   // Mobile Two-Step Signed Approval Inspection (Read-Only)

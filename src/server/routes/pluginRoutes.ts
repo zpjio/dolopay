@@ -40,6 +40,21 @@ export function createPluginRoutes(ctx: GatewayContext): Router {
 
     const nowMs = Date.now();
     const clientIp = ctx.extractClientIp(req);
+
+    // Rate-limit EPay requests by IP (60/min) before signature/PID checks
+    const ipLimit = checkSlidingWindowRateLimit({
+      bucketMap: ctx.ipEpayRateLimitBuckets,
+      clientIp: `ip:${clientIp}`,
+      limitPerMinute: 60,
+      nowMs,
+    });
+    if (!ipLimit.allowed) {
+      return res.status(429).json({
+        code: -1,
+        msg: `易支付接口请求过于频繁，请 ${ipLimit.retryAfterSeconds} 秒后再试`,
+      });
+    }
+
     const params = {
       ...(req.query as Record<string, string>),
       ...(req.body as Record<string, string>),
@@ -54,6 +69,20 @@ export function createPluginRoutes(ctx: GatewayContext): Router {
 
     if (!epayApp) {
       return res.status(401).json({ code: -1, msg: '无效、已禁用或未启用易支付协议的商户 PID' });
+    }
+
+    // Rate-limit EPay requests by merchant PID (120/min)
+    const pidLimit = checkSlidingWindowRateLimit({
+      bucketMap: ctx.ipEpayRateLimitBuckets,
+      clientIp: `pid:${epayApp.appId}`,
+      limitPerMinute: 120,
+      nowMs,
+    });
+    if (!pidLimit.allowed) {
+      return res.status(429).json({
+        code: -1,
+        msg: `商户 PID 调用过于频繁，请 ${pidLimit.retryAfterSeconds} 秒后再试`,
+      });
     }
 
     // EPay active order query compatibility: /api/v1/epay/api.php?act=order&pid=...&key=...&out_trade_no=...
@@ -254,6 +283,7 @@ export function createPluginRoutes(ctx: GatewayContext): Router {
     });
 
     ctx.securityAuditLogs = [result.auditEvent, ...ctx.securityAuditLogs].slice(0, 200);
+    ctx.store.markAuditDirty();
 
     if (!result.ok || !result.matchedOrder) {
       void ctx.saveState();
