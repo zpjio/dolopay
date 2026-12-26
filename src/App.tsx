@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, ChevronDown, KeyRound, Loader2, Lock, LogOut, ShieldCheck, User, X } from 'lucide-react';
 import type {
   ApprovalNotifierId,
   GatewaySettings,
@@ -67,6 +67,16 @@ export default function App() {
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Top-right admin account dropdown & password rotation modal
+  const [showAdminMenu, setShowAdminMenu] = useState(false);
+  const adminMenuRef = useRef<HTMLDivElement | null>(null);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmNewPwd, setConfirmNewPwd] = useState('');
+  const [pwdSubmitting, setPwdSubmitting] = useState(false);
+  const [pwdFeedback, setPwdFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const fetchPublicConfig = useCallback(async () => {
     try {
@@ -137,6 +147,27 @@ export default function App() {
       void fetchAdminState();
     }
   }, [adminToken, activeTab, fetchAdminState]);
+
+  useEffect(() => {
+    if (!showAdminMenu && !showPasswordModal) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (showAdminMenu && adminMenuRef.current && !adminMenuRef.current.contains(e.target as Node)) {
+        setShowAdminMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowAdminMenu(false);
+        setShowPasswordModal(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showAdminMenu, showPasswordModal]);
 
   const adminFetch = async (url: string, init: RequestInit = {}) => {
     const controller = new AbortController();
@@ -232,6 +263,57 @@ export default function App() {
     }
   };
 
+  const handleOpenPasswordModal = () => {
+    setShowAdminMenu(false);
+    setCurrentPwd('');
+    setNewPwd('');
+    setConfirmNewPwd('');
+    setPwdFeedback(null);
+    setShowPasswordModal(true);
+  };
+
+  const handleLogout = () => {
+    setShowAdminMenu(false);
+    setShowPasswordModal(false);
+    setAdminToken(null);
+    setAdminState(null);
+  };
+
+  const handlePasswordChangeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdFeedback(null);
+    if (!currentPwd.trim()) {
+      setPwdFeedback({ ok: false, text: '请输入当前管理员口令' });
+      return;
+    }
+    if (newPwd.trim().length < 10) {
+      setPwdFeedback({ ok: false, text: '新管理员口令不能少于 10 位' });
+      return;
+    }
+    if (newPwd !== confirmNewPwd) {
+      setPwdFeedback({ ok: false, text: '两次输入的新口令不一致' });
+      return;
+    }
+    setPwdSubmitting(true);
+    try {
+      const { ok, body } = await adminFetch('/api/v1/admin/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: currentPwd, newPassword: newPwd }),
+      });
+      const msg = body.msg || (ok ? '管理员口令已更新，其他设备旧会话已失效' : '修改失败');
+      setPwdFeedback({ ok, text: msg });
+      if (ok && body.data?.token) {
+        setAdminToken(body.data.token);
+        await fetchAdminState(body.data.token);
+        setCurrentPwd('');
+        setNewPwd('');
+        setConfirmNewPwd('');
+      }
+    } finally {
+      setPwdSubmitting(false);
+    }
+  };
+
   // Render standalone Mobile Approval Confirmation Page when opened via Feishu / Email / DingTalk / WeCom link
   if (approveRoute) {
     return (
@@ -271,35 +353,91 @@ export default function App() {
           </a>
 
           {!isBuyerCheckoutMode && (
-            <nav aria-label="主导航" className="flex items-center gap-6 text-sm font-medium text-slate-600 overflow-x-auto">
-              {(
-                [
-                  { id: 'cashier', label: '收银台' },
-                  { id: 'orders', label: '订单与核销' },
-                  { id: 'qrcodes', label: '收款码配置' },
-                  { id: 'settings', label: '审批与接入' },
-                ] as const
-              ).map((nav) => {
-                const active = activeTab === nav.id;
-                return (
+            <div className="flex items-center gap-4 sm:gap-6 min-w-0">
+              <nav aria-label="主导航" className="flex items-center gap-5 sm:gap-6 text-sm font-medium text-slate-600 overflow-x-auto">
+                {(
+                  [
+                    { id: 'cashier', label: '收银台' },
+                    { id: 'orders', label: '订单与核销' },
+                    { id: 'qrcodes', label: '收款码配置' },
+                    { id: 'settings', label: '审批与接入' },
+                  ] as const
+                ).map((nav) => {
+                  const active = activeTab === nav.id;
+                  return (
+                    <button
+                      key={nav.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(nav.id);
+                        if (nav.id === 'cashier') void fetchPublicConfig();
+                      }}
+                      className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                        active
+                          ? 'text-slate-900 font-semibold border-blue-600'
+                          : 'text-slate-600 hover:text-slate-900 border-transparent'
+                      }`}
+                    >
+                      {nav.label}
+                    </button>
+                  );
+                })}
+              </nav>
+
+              {adminToken && (
+                <div ref={adminMenuRef} className="relative shrink-0">
                   <button
-                    key={nav.id}
                     type="button"
-                    onClick={() => {
-                      setActiveTab(nav.id);
-                      if (nav.id === 'cashier') void fetchPublicConfig();
-                    }}
-                    className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
-                      active
-                        ? 'text-slate-900 font-semibold border-blue-600'
-                        : 'text-slate-600 hover:text-slate-900 border-transparent'
-                    }`}
+                    aria-label="管理员账户菜单"
+                    aria-expanded={showAdminMenu}
+                    onClick={() => setShowAdminMenu((v) => !v)}
+                    className="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 transition-colors cursor-pointer"
                   >
-                    {nav.label}
+                    <span className="w-6 h-6 rounded-full bg-slate-900 text-white inline-flex items-center justify-center">
+                      <User className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="hidden sm:inline text-xs font-medium text-slate-700">管理员</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-slate-400 transition-transform ${showAdminMenu ? 'rotate-180' : ''}`}
+                    />
                   </button>
-                );
-              })}
-            </nav>
+
+                  {showAdminMenu && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-2 w-48 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-40"
+                    >
+                      <div className="px-3 py-2 border-b border-slate-100 flex items-center gap-2">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                        <span className="text-[11px] font-medium text-slate-600">管理员已登录</span>
+                      </div>
+                      <div className="py-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleOpenPasswordModal}
+                          className="w-full px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                          修改管理口令
+                        </button>
+                      </div>
+                      <div className="border-t border-slate-100 pt-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleLogout}
+                          className="w-full px-3 py-2 text-left text-xs font-medium text-rose-600 hover:bg-rose-50 inline-flex items-center gap-2 cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5 text-rose-500" />
+                          退出登录
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </header>
@@ -561,17 +699,6 @@ export default function App() {
                   appSecret: body.data?.appSecret as string | undefined,
                 };
               }}
-              onChangePassword={async (currentPassword: string, newPassword: string) => {
-                const { ok, body } = await adminFetch('/api/v1/admin/change-password', {
-                  method: 'POST',
-                  body: JSON.stringify({ currentPassword, newPassword }),
-                });
-                if (ok && body.data?.token) {
-                  setAdminToken(body.data.token);
-                  await fetchAdminState(body.data.token);
-                }
-                return { ok, msg: body.msg || (ok ? '口令已更新' : '修改失败') };
-              }}
             />
           )}
         </Suspense>
@@ -579,26 +706,130 @@ export default function App() {
 
       {/* Quiet Footer */}
       <footer className="bg-white border-t border-slate-200 px-6 py-4 mt-8">
-        <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
+        <div className="max-w-[1280px] mx-auto flex items-center justify-between gap-3 text-xs text-slate-500">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>DoloPay（独行付）· 面向独立开发者的轻量个人收款码与多渠道审批网关</span>
           </div>
-          {adminToken && (
-            <button
-              type="button"
-              onClick={() => {
-                setAdminToken(null);
-                setAdminState(null);
-              }}
-              className="text-slate-600 hover:text-slate-900 hover:underline inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Lock className="w-3 h-3" />
-              退出管理员登录
-            </button>
-          )}
         </div>
       </footer>
+
+      {/* Admin Password Rotation Modal */}
+      {showPasswordModal && adminToken && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pwd-modal-title"
+          onClick={() => setShowPasswordModal(false)}
+          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg bg-slate-900 text-white inline-flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </span>
+                <div>
+                  <h2 id="pwd-modal-title" className="text-sm font-bold text-slate-900">
+                    修改管理后台口令
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    修改后自动轮换会话密钥，其他设备旧会话将立即失效
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭弹窗"
+                onClick={() => setShowPasswordModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handlePasswordChangeSubmit} className="p-5 space-y-3.5">
+              <div>
+                <label htmlFor="modal-current-pwd" className="block text-xs font-medium text-slate-700 mb-1">
+                  当前口令
+                </label>
+                <input
+                  id="modal-current-pwd"
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPwd}
+                  onChange={(e) => setCurrentPwd(e.target.value)}
+                  placeholder="输入当前管理员口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label htmlFor="modal-new-pwd" className="block text-xs font-medium text-slate-700 mb-1">
+                  新口令（至少 10 位）
+                </label>
+                <input
+                  id="modal-new-pwd"
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                  placeholder="输入新强口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label htmlFor="modal-confirm-pwd" className="block text-xs font-medium text-slate-700 mb-1">
+                  确认新口令
+                </label>
+                <input
+                  id="modal-confirm-pwd"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmNewPwd}
+                  onChange={(e) => setConfirmNewPwd(e.target.value)}
+                  placeholder="再次输入新口令"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+              </div>
+
+              {pwdFeedback && (
+                <div
+                  role="status"
+                  className={`p-2.5 rounded-lg text-xs border flex items-center gap-2 ${
+                    pwdFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}
+                >
+                  {pwdFeedback.ok && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                  <span>{pwdFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPasswordModal(false)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 rounded-lg cursor-pointer"
+                >
+                  {pwdFeedback?.ok ? '完成' : '取消'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={pwdSubmitting}
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {pwdSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                  更新口令
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
